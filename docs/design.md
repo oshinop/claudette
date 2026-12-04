@@ -157,8 +157,8 @@ owns the terminal until then. While this machine is away, the near end keeps ans
 16 MB are waiting to leave; then claude's next requests wait too. At the end the session waits until
 this machine has confirmed the last write. A transcript being resumed (`--resume <id>`, or the latest
 with `--continue`) comes whole with the warm start, up to 8 MB. One that claude opens to append to
-otherwise is fetched first, in reads sent together, up to the same size. A larger one is written
-through, a round trip per write.
+otherwise is fetched first, in reads sent together, up to 256 MB, and kept in the near end's memory
+while the run lasts. A larger one is written through, a round trip per write.
 
 A host with its own session store (`--session-mirror`) still gets claude's mirror frames, with the
 paths its store expects.

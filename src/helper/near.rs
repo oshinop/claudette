@@ -17,7 +17,7 @@ use crate::mount::workdir::PathMap;
 const TTL: Duration = Duration::from_secs(10);
 const DRAIN: Duration = Duration::from_secs(10);
 const FETCH_CHUNK: u32 = 1 << 20;
-const FETCH_MAX: u64 = 8 << 20;
+const FETCH_MAX: u64 = 256 << 20;
 const QUEUE_MAX: usize = 16 << 20;
 const MAX_PACKET: u32 = 4 << 20;
 
@@ -1209,6 +1209,30 @@ mod tests {
         rig.settle().await;
         handle(rig.answer());
         assert!(rig.near.kept["/old.jsonl"].data == std::fs::read(root.join("old.jsonl")).unwrap(), "kept as the laptop has it");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transcript_at_the_fetch_limit_is_kept_and_one_past_it_written_through() {
+        let (base, root, mut server) = sessions("limit");
+        for (name, size) in [("at.jsonl", FETCH_MAX), ("past.jsonl", FETCH_MAX + 1)] {
+            std::fs::File::create(root.join(name)).unwrap().set_len(size).unwrap();
+        }
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+
+        rig.ask(|id| Packet::Open(Open { id, filename: "/at.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
+        assert!(rig.answers().is_empty(), "the open waits for the fetch");
+        rig.settle().await;
+        handle(rig.answer());
+        assert_eq!(rig.near.kept["/at.jsonl"].data.len() as u64, FETCH_MAX);
+
+        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
+        assert_eq!(sent, 1, "the open goes straight to the laptop");
+        rig.settle().await;
+        handle(rig.answer());
+        assert!(!rig.near.kept.contains_key("/past.jsonl"));
         std::fs::remove_dir_all(base).unwrap();
     }
 }

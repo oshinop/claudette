@@ -232,7 +232,7 @@ fn wait_line(point: &str, prefix: &str) -> String {
 
 const MOUNT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const GRACEFUL_UNMOUNT: Duration = Duration::from_secs(3);
-const UNMOUNT_POLL: Duration = Duration::from_millis(50);
+const UNMOUNT_POLL: Duration = Duration::from_millis(10);
 
 fn seconds(d: Duration) -> String {
     format!("{}", d.as_secs_f64())

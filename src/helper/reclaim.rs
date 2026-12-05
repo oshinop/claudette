@@ -81,10 +81,11 @@ pub fn parse_mounts(text: &str) -> Vec<Mounted> {
                 let owner = options.split([',', '(', ')']).find_map(|o| o.strip_prefix("user_id="))?.to_owned();
                 return Some(Mounted { point: point.to_owned(), owner });
             }
-            if !source.starts_with("fuse-t:") {
+            let (point, options) = rest.rsplit_once(" (")?;
+            let kind = options.split(", ").next()?;
+            if !(source.starts_with("fuse-t:") || kind == "macfuse" || kind.starts_with("macfuse_")) {
                 return None;
             }
-            let (point, options) = rest.rsplit_once(" (")?;
             let owner = options.trim_end_matches(')').rsplit_once("mounted by ")?.1.to_owned();
             Some(Mounted { point: point.to_owned(), owner })
         })
@@ -308,6 +309,29 @@ fuse-t:/claudette-config on /private/tmp/claudette-0123456789abcdef.plugins (nfs
         assert_eq!(mounts[1], Mounted { point: "/private/tmp/claudette-ec549438008d33a6.plugins".into(), owner: "alice".into() });
         let linux = parse_mounts(":/ on /tmp/claudette-0123456789abcdef.plugins type fuse.sshfs (rw,nosuid,nodev,relatime,user_id=1000,group_id=1000)");
         assert_eq!(linux, [Mounted { point: "/tmp/claudette-0123456789abcdef.plugins".into(), owner: "1000".into() }]);
+    }
+
+    #[test]
+    fn macfuse_rows_parse_so_a_dead_runs_mounts_are_unmounted_before_its_files_go() {
+        let store = "/private/tmp/claudette-ec549438008d33a6.store";
+        let api = "/Users/alice/.claudette/ws/5c0ffee12345/api-7a2b55c3";
+        let mounts = parse_mounts(&format!(
+            "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+sshfs#:/ on {store} (macfuse, nodev, nosuid, synchronous, mounted by alice)
+sshfs#:/ on {api} (macfuse_sshfs, nodev, nosuid, synchronous, mounted by alice)
+sshfs#singh@127.0.0.1:/tmp/dir on /private/tmp/ssh (macfuse, nodev, nosuid, synchronous, mounted by singh)
+map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)"
+        ));
+        assert_eq!(
+            mounts,
+            [
+                Mounted { point: store.into(), owner: "alice".into() },
+                Mounted { point: api.into(), owner: "alice".into() },
+                Mounted { point: "/private/tmp/ssh".into(), owner: "singh".into() },
+            ]
+        );
+        assert_eq!(plan(&[], &mounts, &me(), None).unmount, [store, api]);
     }
 
     #[test]

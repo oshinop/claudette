@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::{Cursor, IsTerminal};
+use std::io::{Cursor, IsTerminal, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,9 @@ use crate::mount::workdir::PathMap;
 const TTL: Duration = Duration::from_secs(10);
 const DRAIN: Duration = Duration::from_secs(10);
 const FETCH_CHUNK: u32 = 1 << 20;
-const FETCH_MAX: u64 = 256 << 20;
+const FETCH_MAX: u64 = 64 << 20;
+const KEPT_TAIL: u64 = 1 << 20;
+const WHOLE_READ: u64 = 512 << 10;
 const QUEUE_MAX: usize = 16 << 20;
 const MAX_PACKET: u32 = 4 << 20;
 
@@ -47,6 +49,12 @@ fn split(path: &str) -> Option<(&str, &str)> {
 
 fn is_transcript(path: &str) -> bool {
     path.ends_with(".jsonl")
+}
+
+fn part(data: &[u8], at: u64, len: u32) -> Option<&[u8]> {
+    let start = usize::try_from(at).unwrap_or(usize::MAX).min(data.len());
+    let end = start.saturating_add(len as usize).min(data.len());
+    (start < end || len == 0).then(|| &data[start..end])
 }
 
 fn unix_now() -> u32 {
@@ -137,6 +145,7 @@ impl Cache {
 }
 
 struct Kept {
+    base: u64,
     data: Vec<u8>,
     attrs: FileAttributes,
 }
@@ -145,24 +154,71 @@ impl Kept {
     fn new(mode: u32) -> Kept {
         let now = unix_now();
         let attrs = FileAttributes { permissions: Some(0o100000 | (mode & 0o777)), atime: Some(now), mtime: Some(now), ..FileAttributes::default() };
-        Kept { data: vec![], attrs }
+        Kept { base: 0, data: vec![], attrs }
+    }
+
+    fn len(&self) -> u64 {
+        self.base + self.data.len() as u64
     }
 
     fn attrs(&self) -> FileAttributes {
         let mut attrs = self.attrs.clone();
-        attrs.size = Some(self.data.len() as u64);
+        attrs.size = Some(self.len());
         attrs
     }
 
     fn touch(&mut self) {
         self.attrs.mtime = Some(unix_now());
     }
+
+    fn resize(&mut self, size: u64) {
+        self.base = self.base.min(size);
+        self.data.resize(usize::try_from(size - self.base).unwrap_or(usize::MAX), 0);
+    }
+
+    fn edit<T>(&mut self, change: impl FnOnce(&mut Tail) -> T) -> T {
+        let mut tail = Tail { base: self.base, file: Cursor::new(std::mem::take(&mut self.data)) };
+        let changed = change(&mut tail);
+        self.data = tail.file.into_inner();
+        changed
+    }
+}
+
+struct Tail {
+    base: u64,
+    file: Cursor<Vec<u8>>,
+}
+
+impl Write for Tail {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        Write::write(&mut self.file, bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Write::flush(&mut self.file)
+    }
+}
+
+impl Seek for Tail {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let to = match to {
+            SeekFrom::Start(at) => SeekFrom::Start(at.checked_sub(self.base).ok_or(std::io::ErrorKind::InvalidInput)?),
+            relative => relative,
+        };
+        Ok(self.file.seek(to)? + self.base)
+    }
 }
 
 enum Local {
     Dir(Vec<File>),
     Snapshot { data: Bytes, attrs: FileAttributes },
-    Kept { path: String, lines: Option<LineWriter>, failed: Option<StatusCode> },
+    Kept { path: String, lines: Option<LineWriter>, failed: Option<StatusCode>, through: bool },
+}
+
+struct Remote {
+    path: String,
+    writes: bool,
+    head: Option<u64>,
 }
 
 enum KeptChange {
@@ -196,10 +252,11 @@ struct Fetch {
     path: String,
     handle: String,
     attrs: FileAttributes,
+    base: u64,
     data: Vec<u8>,
     next: u64,
     waiting: usize,
-    open: (u32, OpenFlags, FileAttributes, Bytes),
+    open: Option<(u32, OpenFlags, FileAttributes, Bytes)>,
 }
 
 enum Act {
@@ -220,7 +277,7 @@ struct Near {
     kept: HashMap<String, Kept>,
     local: HashMap<String, Local>,
     remote_dirs: HashMap<String, (String, Vec<File>, u64)>,
-    remote_files: HashMap<String, (String, bool)>,
+    remote_files: HashMap<String, Remote>,
     pending: HashMap<u32, Pending>,
     next_id: u32,
     next_handle: u64,
@@ -249,7 +306,7 @@ impl Near {
         for (path, data) in warm.contents {
             match cache.lookup(&path) {
                 Some(Some(attrs)) if writeback.is_some() && is_transcript(&path) => {
-                    kept.insert(path, Kept { data, attrs });
+                    kept.insert(path, Kept { base: 0, data, attrs });
                 }
                 _ => {
                     cache.contents.insert(path, Fresh::new(Bytes::from(data)));
@@ -433,7 +490,10 @@ impl Near {
 
     fn fstat(&mut self, id: u32, handle: &str, raw: &Bytes) {
         let attrs = match self.local.get(handle) {
-            None => return self.forward(Some(id), raw, Then::Pass),
+            None => match self.remote_files.get(handle).and_then(|remote| self.kept.get(&remote.path)) {
+                Some(kept) => Some(kept.attrs()),
+                None => return self.forward(Some(id), raw, Then::Pass),
+            },
             Some(Local::Snapshot { attrs, .. }) => Some(attrs.clone()),
             Some(Local::Kept { path, .. }) => self.kept.get(path).map(Kept::attrs),
             Some(Local::Dir(_)) => None,
@@ -524,10 +584,13 @@ impl Near {
                 if exclusive {
                     self.status(id, StatusCode::Failure);
                 } else if pflags.contains(OpenFlags::TRUNCATE) {
-                    self.kept.insert(path.clone(), Kept { data: vec![], attrs: existing });
+                    self.kept.insert(path.clone(), Kept { base: 0, data: vec![], attrs: existing });
                     self.open_kept_now(id, path, pflags, attrs);
                 } else if existing.len() <= FETCH_MAX {
-                    self.start_fetch(id, path, pflags, attrs, existing, raw);
+                    self.start_fetch(path, existing, 0, Some((id, pflags, attrs, raw.clone())));
+                } else if pflags.contains(OpenFlags::APPEND) {
+                    let base = existing.len().saturating_sub(KEPT_TAIL);
+                    self.start_fetch(path, existing, base, Some((id, pflags, attrs, raw.clone())));
                 } else {
                     self.write_through(id, path, raw);
                 }
@@ -538,36 +601,43 @@ impl Near {
 
     fn open_kept_now(&mut self, id: u32, path: String, pflags: OpenFlags, attrs: FileAttributes) {
         let writes = pflags.intersects(OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE);
-        let size = {
+        let (size, partial) = {
             let kept = self.kept.get_mut(&path).expect("a kept transcript");
-            if pflags.contains(OpenFlags::TRUNCATE) && !kept.data.is_empty() {
-                kept.data.clear();
+            if pflags.contains(OpenFlags::TRUNCATE) && kept.len() > 0 {
+                kept.resize(0);
                 kept.touch();
             }
-            kept.data.len() as u64
+            (kept.len(), kept.base > 0)
         };
         let handle = self.new_handle();
-        if writes && let Ok(request) = russh_sftp::ser::to_bytes(&OpenAs { handle: handle.clone(), filename: path.clone(), pflags, attrs }) {
-            self.send_own(Then::OpenedBehind { handle: handle.clone(), path: path.clone() }, |id| Packet::Extended(Extended { id, request: OPEN_AS.into(), data: request.to_vec() }));
+        let through = writes || partial;
+        if through && let Ok(request) = russh_sftp::ser::to_bytes(&OpenAs { handle: handle.clone(), filename: path.clone(), pflags, attrs }) {
+            let then = if writes { Then::OpenedBehind { handle: handle.clone(), path: path.clone() } } else { Then::Pass };
+            self.send_own(then, |id| Packet::Extended(Extended { id, request: OPEN_AS.into(), data: request.to_vec() }));
         }
-        self.local.insert(handle.clone(), Local::Kept { path, lines: writes.then(|| LineWriter::new(pflags, size)), failed: None });
+        self.local.insert(handle.clone(), Local::Kept { path, lines: writes.then(|| LineWriter::new(pflags, size)), failed: None, through });
         self.reply(Packet::Handle(Handle { id, handle }));
     }
 
-    fn start_fetch(&mut self, id: u32, path: String, pflags: OpenFlags, attrs: FileAttributes, existing: FileAttributes, raw: &Bytes) {
+    fn start_fetch(&mut self, path: String, existing: FileAttributes, base: u64, open: Option<(u32, OpenFlags, FileAttributes, Bytes)>) -> bool {
         let handle = self.new_handle();
         let Ok(request) = russh_sftp::ser::to_bytes(&OpenAs { handle: handle.clone(), filename: path.clone(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }) else {
-            return self.write_through(id, path, raw);
+            if let Some((id, _, _, raw)) = open {
+                self.write_through(id, path, &raw);
+            }
+            return false;
         };
         self.send_own(Then::FetchOpen(handle.clone()), |id| Packet::Extended(Extended { id, request: OPEN_AS.into(), data: request.to_vec() }));
-        let reads = existing.len() / u64::from(FETCH_CHUNK) + 1;
-        self.fetch = Some(Fetch { path, handle, attrs: existing, data: vec![], next: 0, waiting: 0, open: (id, pflags, attrs, raw.clone()) });
-        self.fetch_more(reads);
+        let size = existing.len().saturating_sub(base);
+        let data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        self.fetch = Some(Fetch { path, handle, attrs: existing, base, data, next: base, waiting: 0, open });
+        self.fetch_more(size / u64::from(FETCH_CHUNK) + 1);
+        true
     }
 
     fn fetch_more(&mut self, reads: u64) {
         for _ in 0..reads {
-            let Some(fetch) = self.fetch.as_mut().filter(|f| f.next <= FETCH_MAX) else { return };
+            let Some(fetch) = self.fetch.as_mut().filter(|f| f.next - f.base <= FETCH_MAX) else { return };
             let (handle, offset) = (fetch.handle.clone(), fetch.next);
             fetch.next += u64::from(FETCH_CHUNK);
             fetch.waiting += 1;
@@ -582,12 +652,13 @@ impl Near {
     fn fetched(&mut self, offset: u64, packet: Option<Packet>) {
         let Some(fetch) = self.fetch.as_mut() else { return };
         fetch.waiting -= 1;
+        let at = fetch.base + fetch.data.len() as u64;
         let ended = match packet {
-            Some(Packet::Data(chunk)) if offset == fetch.data.len() as u64 => {
+            Some(Packet::Data(chunk)) if offset == at => {
                 fetch.data.extend_from_slice(&chunk.data);
                 chunk.data.len() < FETCH_CHUNK as usize
             }
-            Some(Packet::Status(s)) if s.status_code == StatusCode::Eof && offset >= fetch.data.len() as u64 => true,
+            Some(Packet::Status(s)) if s.status_code == StatusCode::Eof && offset >= at => true,
             _ => return self.end_fetch(false),
         };
         if fetch.waiting > 0 {
@@ -595,7 +666,7 @@ impl Near {
         }
         if ended {
             self.end_fetch(true);
-        } else if fetch.next > FETCH_MAX {
+        } else if fetch.next - fetch.base > FETCH_MAX {
             self.end_fetch(false);
         } else {
             self.fetch_more(1);
@@ -606,12 +677,15 @@ impl Near {
         let Some(fetch) = self.fetch.take() else { return };
         let handle = fetch.handle.clone();
         self.send_own(Then::Pass, |id| Packet::Close(Close { id, handle }));
-        let (id, pflags, attrs, raw) = fetch.open;
         if complete {
-            self.kept.insert(fetch.path.clone(), Kept { data: fetch.data, attrs: fetch.attrs });
-            self.open_kept_now(id, fetch.path, pflags, attrs);
-        } else {
-            self.write_through(id, fetch.path, &raw);
+            self.kept.insert(fetch.path.clone(), Kept { base: fetch.base, data: fetch.data, attrs: fetch.attrs });
+        }
+        if let Some((id, pflags, attrs, raw)) = fetch.open {
+            if complete {
+                self.open_kept_now(id, fetch.path, pflags, attrs);
+            } else {
+                self.write_through(id, fetch.path, &raw);
+            }
         }
         while self.fetch.is_none()
             && let Some(raw) = self.deferred.pop_front()
@@ -621,31 +695,61 @@ impl Near {
     }
 
     fn read(&mut self, id: u32, handle: &str, offset: u64, len: u32, raw: &Bytes) {
-        let data: &[u8] = match self.local.get(handle) {
-            None => return self.forward(Some(id), raw, Then::Pass),
-            Some(Local::Snapshot { data, .. }) => data,
+        let (base, data): (u64, &[u8]) = match self.local.get(handle) {
+            None => return self.read_remote(id, handle, offset, len, raw),
+            Some(Local::Snapshot { data, .. }) => (0, &data[..]),
             Some(Local::Kept { path, .. }) => match self.kept.get(path) {
-                Some(kept) => &kept.data,
+                Some(kept) => (kept.base, &kept.data[..]),
                 None => return self.status(id, StatusCode::Failure),
             },
             Some(Local::Dir(_)) => return self.status(id, StatusCode::Failure),
         };
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-        let end = start.saturating_add(len as usize).min(data.len());
-        if start == end && len > 0 {
-            return self.status(id, StatusCode::Eof);
+        match offset.checked_sub(base) {
+            Some(at) => self.send_part(id, data, at, len),
+            None => self.forward(Some(id), raw, Then::Pass),
         }
-        self.reply(Packet::Data(Data { id, data: data[start..end].to_vec() }));
+    }
+
+    fn send_part(&self, id: u32, data: &[u8], at: u64, len: u32) {
+        match part(data, at, len) {
+            Some(data) => self.reply(Packet::Data(Data { id, data: data.to_vec() })),
+            None => self.status(id, StatusCode::Eof),
+        }
+    }
+
+    fn read_remote(&mut self, id: u32, handle: &str, offset: u64, len: u32, raw: &Bytes) {
+        if let Some(kept) = self.remote_files.get(handle).and_then(|remote| self.kept.get(&remote.path))
+            && let Some(at) = offset.checked_sub(kept.base)
+        {
+            return self.send_part(id, &kept.data, at, len);
+        }
+        if self.reads_whole(handle, offset, len) {
+            return self.deferred.push_back(raw.clone());
+        }
+        self.forward(Some(id), raw, Then::Pass);
+    }
+
+    fn reads_whole(&mut self, handle: &str, offset: u64, len: u32) -> bool {
+        let Some(remote) = self.remote_files.get_mut(handle) else { return false };
+        let Some(head) = remote.head.as_mut() else { return false };
+        *head += u64::from(len).min(WHOLE_READ.saturating_sub(offset));
+        if *head < WHOLE_READ {
+            return false;
+        }
+        remote.head = None;
+        let path = remote.path.clone();
+        match self.cache.lookup(&path) {
+            Some(Some(existing)) if existing.is_regular() && existing.len() <= FETCH_MAX => self.start_fetch(path, existing, 0, None),
+            _ => false,
+        }
     }
 
     fn write(&mut self, id: u32, handle: String, offset: u64, data: &[u8], raw: &Bytes) {
         let act = match self.local.get_mut(&handle) {
-            None => Act::Through(self.remote_files.get(&handle).map(|(path, _)| path.clone())),
-            Some(Local::Kept { path, lines: Some(lines), failed: None }) => match (self.kept.get_mut(path.as_str()), self.writeback.as_ref()) {
+            None => Act::Through(self.remote_files.get(&handle).map(|remote| remote.path.clone())),
+            Some(Local::Kept { path, lines: Some(lines), failed: None, .. }) => match (self.kept.get_mut(path.as_str()), self.writeback.as_ref()) {
                 (Some(kept), Some(paths)) => {
-                    let mut file = Cursor::new(std::mem::take(&mut kept.data));
-                    let written = lines.write(paths, &mut file, offset, data);
-                    kept.data = file.into_inner();
+                    let written = kept.edit(|file| lines.write(paths, file, offset, data));
                     kept.touch();
                     if written.is_ok() { Act::Behind } else { Act::Answer(StatusCode::Failure) }
                 }
@@ -660,18 +764,20 @@ impl Near {
     fn close(&mut self, id: u32, handle: String, raw: &Bytes) {
         let act = match self.local.remove(&handle) {
             None => return self.forward(Some(id), raw, Then::Close(handle)),
-            Some(Local::Kept { path, lines: Some(mut lines), failed }) => {
+            Some(Local::Kept { path, lines: Some(mut lines), failed, .. }) => {
                 if let (Some(kept), Some(paths)) = (self.kept.get_mut(&path), self.writeback.as_ref()) {
                     let before = kept.data.len();
-                    let mut file = Cursor::new(std::mem::take(&mut kept.data));
-                    let _ = lines.flush(paths, &mut file, true);
-                    kept.data = file.into_inner();
+                    let _ = kept.edit(|file| lines.flush(paths, file, true));
                     if kept.data.len() != before {
                         kept.touch();
                     }
                 }
                 self.forward(None, raw, Then::Behind(handle));
                 return self.status(id, failed.unwrap_or(StatusCode::Ok));
+            }
+            Some(Local::Kept { through: true, .. }) => {
+                self.forward(None, raw, Then::Pass);
+                return self.status(id, StatusCode::Ok);
             }
             Some(_) => Act::Answer(StatusCode::Ok),
         };
@@ -680,12 +786,12 @@ impl Near {
 
     fn fsetstat(&mut self, id: u32, handle: String, attrs: &FileAttributes, raw: &Bytes) {
         let act = match self.local.get_mut(&handle) {
-            None => Act::Through(self.remote_files.get(&handle).map(|(path, _)| path.clone())),
-            Some(Local::Kept { path, lines: Some(lines), failed: None }) => {
+            None => Act::Through(self.remote_files.get(&handle).map(|remote| remote.path.clone())),
+            Some(Local::Kept { path, lines: Some(lines), failed: None, .. }) => {
                 if let Some(kept) = self.kept.get_mut(path.as_str()) {
                     if let Some(size) = attrs.size {
                         lines.truncate(size);
-                        kept.data.resize(usize::try_from(size).unwrap_or(usize::MAX), 0);
+                        kept.resize(size);
                         kept.touch();
                     }
                     if let Some(mtime) = attrs.mtime {
@@ -720,7 +826,7 @@ impl Near {
     fn setstat(&mut self, id: u32, path: String, attrs: &FileAttributes, raw: &Bytes) {
         let Some(kept) = self.kept.get_mut(&path) else { return self.change(id, raw, vec![path], false, KeptChange::None) };
         if let Some(size) = attrs.size {
-            kept.data.resize(usize::try_from(size).unwrap_or(usize::MAX), 0);
+            kept.resize(size);
             kept.touch();
         }
         if let Some(mtime) = attrs.mtime {
@@ -815,7 +921,8 @@ impl Near {
             },
             Then::Open { path, writes } => {
                 if let Some(Packet::Handle(h)) = &packet {
-                    self.remote_files.insert(h.handle.clone(), (path.clone(), writes));
+                    let head = (!writes && self.writeback.is_some() && is_transcript(&path)).then_some(0);
+                    self.remote_files.insert(h.handle.clone(), Remote { path: path.clone(), writes, head });
                 }
                 if writes {
                     self.forget(&path);
@@ -823,7 +930,7 @@ impl Near {
             }
             Then::Close(handle) => {
                 self.remote_dirs.remove(&handle);
-                if let Some((path, true)) = self.remote_files.remove(&handle) {
+                if let Some(Remote { path, writes: true, .. }) = self.remote_files.remove(&handle) {
                     self.forget(&path);
                 }
             }
@@ -1213,26 +1320,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_transcript_at_the_fetch_limit_is_kept_and_one_past_it_written_through() {
-        let (base, root, mut server) = sessions("limit");
+    async fn a_transcript_read_from_its_start_is_fetched_whole_once_its_first_part_has_been_asked_for() {
+        let (base, root, mut server) = sessions("ahead");
+        let content: String = (0..300_000).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        std::fs::write(root.join("old.jsonl"), &content).unwrap();
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let far = WHOLE_READ * 2;
+        let part = |at: u64, len: usize| content.as_bytes()[at as usize..at as usize + len].to_vec();
+
+        rig.ask(|id| Packet::Open(Open { id, filename: "/old.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        rig.settle().await;
+        let h = handle(rig.answer());
+        rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: 0, len: (WHOLE_READ - 1) as u32 }));
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: far, len: 16 }));
+        assert_eq!(sent, 1, "one byte short of the first part: still read from the laptop");
+        rig.settle().await;
+        rig.answers();
+
+        rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: WHOLE_READ - 1, len: 1 }));
+        assert!(rig.answers().is_empty(), "the read waits for the fetch");
+        rig.settle().await;
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == part(WHOLE_READ - 1, 1)));
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: far, len: 16 }));
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == part(far, 16)));
+        assert_eq!(sent, 0, "read here from then on");
+        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/old.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
+        handle(rig.answer());
+        assert_eq!(sent, 1, "the open to append goes behind, with nothing left to fetch");
+        rig.settle().await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transcript_past_the_fetch_limit_is_appended_to_behind_with_only_its_end_kept() {
+        let (base, root, mut server) = sessions("tail");
         for (name, size) in [("at.jsonl", FETCH_MAX), ("past.jsonl", FETCH_MAX + 1)] {
             std::fs::File::create(root.join(name)).unwrap().set_len(size).unwrap();
         }
         let warm = warm_of(&mut server);
         let mut rig = Rig::new(warm, true, server);
         rig.settle().await;
+        let line = b"{\"n\":1}\n";
 
         rig.ask(|id| Packet::Open(Open { id, filename: "/at.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
-        assert!(rig.answers().is_empty(), "the open waits for the fetch");
         rig.settle().await;
         handle(rig.answer());
-        assert_eq!(rig.near.kept["/at.jsonl"].data.len() as u64, FETCH_MAX);
+        let kept = &rig.near.kept["/at.jsonl"];
+        assert_eq!((kept.base, kept.data.len() as u64), (0, FETCH_MAX), "at the limit the whole transcript is kept");
 
-        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
-        assert_eq!(sent, 1, "the open goes straight to the laptop");
+        rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
         rig.settle().await;
-        handle(rig.answer());
-        assert!(!rig.near.kept.contains_key("/past.jsonl"));
+        let h = handle(rig.answer());
+        let kept = &rig.near.kept["/past.jsonl"];
+        assert_eq!((kept.base, kept.data.len() as u64), (FETCH_MAX + 1 - KEPT_TAIL, KEPT_TAIL), "past it only the end is");
+        let (_, sent) = rig.ask(|id| Packet::Write(Write { id, handle: h.clone(), offset: FETCH_MAX + 1, data: line.to_vec() }));
+        assert_eq!((code(rig.answer()), sent), (StatusCode::Ok, 1), "answered here and sent behind");
+        rig.ask(|id| Packet::Close(Close { id, handle: h }));
+        assert_eq!(code(rig.answer()), StatusCode::Ok);
+
+        rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        let r = handle(rig.answer());
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: r.clone(), offset: FETCH_MAX + 1, len: 64 }));
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == line));
+        assert_eq!(sent, 0, "the end is read here");
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: r.clone(), offset: 0, len: 8 }));
+        assert_eq!(sent, 1, "the start is read from the laptop");
+        rig.settle().await;
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == [0u8; 8]));
+        rig.ask(|id| Packet::Close(Close { id, handle: r }));
+        assert_eq!(code(rig.answer()), StatusCode::Ok);
+        rig.settle().await;
+
+        let mut laptop = std::fs::File::open(root.join("past.jsonl")).unwrap();
+        assert_eq!(laptop.metadata().unwrap().len(), FETCH_MAX + 1 + line.len() as u64);
+        let mut end = [0u8; 8];
+        laptop.seek(SeekFrom::End(-8)).unwrap();
+        std::io::Read::read_exact(&mut laptop, &mut end).unwrap();
+        assert_eq!(&end, line);
         std::fs::remove_dir_all(base).unwrap();
     }
 }

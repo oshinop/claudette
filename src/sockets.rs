@@ -19,6 +19,44 @@ use crate::tools::Workspace;
 
 pub type HookAnswer = Arc<dyn Fn(&Object) -> Value + Send + Sync>;
 
+struct Served {
+    conn: UnixStream,
+    _done: tokio::sync::oneshot::Sender<()>,
+}
+
+impl tokio::io::AsyncRead for Served {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.conn).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Served {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.conn).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.conn).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.conn).poll_shutdown(cx)
+    }
+}
+
+fn serve_apart(conn: UnixStream, handler: impl russh_sftp::server::Handler + Send + 'static) {
+    let Ok(conn) = conn.into_std() else { return };
+    std::thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        runtime.block_on(async move {
+            let Ok(conn) = UnixStream::from_std(conn) else { return };
+            let (done, ended) = tokio::sync::oneshot::channel();
+            russh_sftp::server::run(Served { conn, _done: done }, handler).await;
+            let _ = ended.await;
+        });
+    });
+}
+
 pub struct RunFile {
     pub name: String,
     pub remote: String,
@@ -149,7 +187,7 @@ impl SocketHub {
         self.spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
                 if let Some(content) = sftp::UserContent::new(&dir) {
-                    russh_sftp::server::run(conn, content).await;
+                    serve_apart(conn, content);
                 }
             }
         });
@@ -166,7 +204,7 @@ impl SocketHub {
         let (path, listener) = self.listen()?;
         self.spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
-                russh_sftp::server::run(conn, sftp::Plugins::new(plugins.clone(), callbacks.clone())).await;
+                serve_apart(conn, sftp::Plugins::new(plugins.clone(), callbacks.clone()));
             }
         });
         Ok(Some(forwards.add(&path)))
@@ -176,7 +214,7 @@ impl SocketHub {
         let (path, listener) = self.listen()?;
         self.spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
-                russh_sftp::server::run(conn, crate::mount::store::Store::new(stage.clone())).await;
+                serve_apart(conn, crate::mount::store::Store::new(stage.clone()));
             }
         });
         Ok(forwards.add(&path))
@@ -222,7 +260,7 @@ impl SocketHub {
         self.spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
                 match sftp::Sessions::new(&root, paths.clone()) {
-                    Ok(sessions) => russh_sftp::server::run(conn, sessions).await,
+                    Ok(sessions) => serve_apart(conn, sessions),
                     Err(e) => crate::log::warn(&format!("cannot serve {}: {e}", root.display())),
                 }
             }
@@ -237,7 +275,7 @@ impl SocketHub {
         self.spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
                 match sftp::Project::new(&root, Some(settings.clone()), respect_gitignore) {
-                    Ok(project) => russh_sftp::server::run(conn, project).await,
+                    Ok(project) => serve_apart(conn, project),
                     Err(e) => crate::log::warn(&format!("cannot serve {}: {e}", root.display())),
                 }
             }

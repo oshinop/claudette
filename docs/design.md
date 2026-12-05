@@ -40,6 +40,27 @@ machine, and `sshfs -o passive` mounts it there. claude runs in the mounted proj
   Keychain reachable, where Claude Code keeps its login.
 - The mount and the run's sockets go away when claude exits, however it exits. If the mount ends
   early (sshfs crashed), claudette says so on stderr.
+- A mount whose server dies never leaves claude waiting on it. FUSE-T serves each mount on macOS as
+  a hard NFS mount through its own `go-nfsv4`, with no mount option for a timeout, so a read waits
+  for as long as that server is gone. Every 2 seconds the run checks each mount's sshfs and, on
+  macOS, the `go-nfsv4` it started; when either has died, it stops the other and force-unmounts
+  the mount, so claude's reads there fail instead of waiting. The plugin store that
+  `claudette plugin` mounts is watched the same way. The run finds those servers with `pgrep`, so a
+  remote machine without it starts no session.
+- When the run's shell on the remote machine ends, the holder stops whatever it left: the processes
+  of its group, the `go-nfsv4` servers they started, which run in sessions of their own, and their
+  mounts, then removes the run's files. This covers a shell killed with SIGKILL, whose own cleanup
+  never ran. A graceful unmount gets 3 seconds before the mount is forced.
+- Each holder, as it starts, stops what earlier runs of this remote user left behind with nobody to
+  stop it: an sshfs in passive mode (`-o passive`, which sshfs 2 shows as `slave`) or a `go-nfsv4`
+  whose mount point is a workspace folder or a run's `/tmp/claudette-<run>.*`, whose parent is gone
+  (PPID 1), and that has run for at least a minute; and it force-unmounts those folders when
+  nothing serves them. An sshfs started by hand, or mounting anywhere else, is left alone.
+- A sweep removes nothing it can't account for. It lists the mounts before the processes, so a
+  mount that appears in between is listed with its server, and it skips everything when `ps` or
+  `mount` is missing, fails or lists nothing it can read. Just before forcing each folder it lists
+  them again and leaves the folder if it is no longer mounted or a server it isn't stopping now
+  serves it, such as a session that started meanwhile in the same workspace folder.
 
 Through the mount the remote claude loads the project's settings, skills, commands, agents and
 output styles itself, and `@` mentions and autocomplete show your files. Its own file and shell work
@@ -67,6 +88,12 @@ what it already knows:
 - **Write-behind** for transcripts (see [Sessions](#sessions)).
 
 Anything else goes to this machine.
+
+Each connection to a mount's server here is served on a thread of its own, so a file whose read
+blocks (a network disk that stopped answering) holds only that mount, never the session's link or
+its other mounts. Opening a named pipe, a socket or a device through a mount fails at once rather
+than waiting for a writer, including the project's settings files, which claudette reads to show
+claude its view of them.
 
 The environment prompt includes the working directory's and its ancestors' memory files. When a
 local Read, Edit, Write or NotebookEdit first touches a file below a working directory, the tool
@@ -117,6 +144,11 @@ When the connection drops (this machine sleeps, the network changes, ssh dies), 
 - claudette reconnects on a new ssh connection after one second, then backs off to every 15
   seconds, and says so on stderr. Each side resends the frames the other had not acknowledged, so
   nothing is lost or repeated.
+- ssh's keepalive (15 seconds, three times) notices a dead connection on this machine. The remote
+  machine's end can't rely on it: sshd there may keep a connection to a machine that went away
+  open for hours. So either side drops a connection that has taken none of the frames written to
+  it for 60 seconds, and the session waits for claudette as above, instead of holding every frame
+  behind the one that is stuck.
 - The holder keeps a session whose claudette never comes back for `detach_timeout` (12 hours
   by default), then stops claude and cleans up. A new claudette cannot take over a waiting session:
   if this machine's process is gone, the session is too.

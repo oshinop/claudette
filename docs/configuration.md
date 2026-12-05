@@ -12,7 +12,8 @@ The remote machine needs:
 - `sshfs`, to mount the project: the `sshfs` package (FUSE 3) on Linux, or sshfs from
   [macFUSE](https://macfuse.github.io) or [FUSE-T](https://www.fuse-t.org) on macOS;
 - a sandbox, because claude always runs in one: bubblewrap (`bwrap`) on Linux, the built-in
-  `sandbox-exec` on macOS.
+  `sandbox-exec` on macOS;
+- `pgrep`, to watch each mount's server: procps on Linux, built in on macOS.
 
 claudette installs none of these. A session that finds one missing stops and names it, and
 `claudette +doctor` says what each missing one is for. On first use, claudette copies itself to

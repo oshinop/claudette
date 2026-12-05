@@ -130,6 +130,7 @@ pub async fn hold(run: &str) -> i32 {
         detach_timeout: AtomicU64::new(60),
         relay: tokio::sync::Mutex::new(None),
     });
+    let reclaiming = tokio::task::spawn_blocking(|| super::reclaim::sweep(None));
     let mut current: Option<tokio::task::JoinHandle<()>> = None;
     let mut detached_since = Some(tokio::time::Instant::now());
     loop {
@@ -163,6 +164,7 @@ pub async fn hold(run: &str) -> i32 {
         }
     }
     holder.stop().await;
+    let _ = reclaiming.await;
     0
 }
 
@@ -452,6 +454,8 @@ impl Holder {
 
     async fn finish(&self, code: i32, readers: Vec<tokio::task::JoinHandle<()>>) {
         let _ = tokio::time::timeout(Duration::from_secs(3), futures_util::future::join_all(readers)).await;
+        let group = self.group.load(Ordering::SeqCst) as i32;
+        let _ = tokio::task::spawn_blocking(move || super::reclaim::sweep(Some(group))).await;
         self.exited.store(true, Ordering::SeqCst);
         self.link.send(&Frame::Exit(code)).await;
         self.detach_timeout.fetch_min(EXITED_DETACH_TIMEOUT, Ordering::SeqCst);
@@ -459,7 +463,12 @@ impl Holder {
     }
 
     async fn stop(&self) {
-        if !self.exited.load(Ordering::SeqCst) && self.group.load(Ordering::SeqCst) != 0 {
+        let group = self.group.load(Ordering::SeqCst) as i32;
+        if !self.exited.load(Ordering::SeqCst) && group != 0 {
+            let leftovers = tokio::task::spawn_blocking(move || {
+                super::reclaim::survey().map(|(procs, mounts)| super::reclaim::plan(&procs, &mounts, &super::reclaim::me(), Some(group)))
+            })
+            .await;
             self.signal(libc::SIGTERM);
             for _ in 0..50 {
                 if self.exited.load(Ordering::SeqCst) {
@@ -469,6 +478,13 @@ impl Holder {
             }
             if !self.exited.load(Ordering::SeqCst) {
                 self.signal(libc::SIGKILL);
+            }
+            if let Ok(Some(leftovers)) = leftovers {
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::reclaim::carry_out(&leftovers);
+                    super::reclaim::sweep(Some(group));
+                })
+                .await;
             }
         }
         for path in self.sockets.lock().unwrap().iter() {
@@ -483,6 +499,8 @@ impl Holder {
             }
         }
         let _ = std::fs::remove_file(log_path(&self.run));
+        let run = self.run.clone();
+        let _ = tokio::task::spawn_blocking(move || super::reclaim::remove_run_files(&run)).await;
     }
 
     async fn deliver(&self, line: Vec<u8>) {

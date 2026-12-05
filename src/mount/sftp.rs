@@ -26,6 +26,33 @@ fn is_writable(relative: &Path) -> bool {
     all.contains(&".claude") || (all.len() == 1 && name.starts_with(".mcp.json")) || (name.starts_with("CLAUDE") && name.contains(".md"))
 }
 
+fn open_regular(options: &OpenOptions, path: &Path) -> Result<FsFile, StatusCode> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = options.clone().custom_flags(libc::O_NONBLOCK).open(path).map_err(|e| io_status(&e))?;
+    if !file.metadata().map_err(|e| io_status(&e))?.is_file() {
+        return Err(StatusCode::OpUnsupported);
+    }
+    Ok(file)
+}
+
+fn reading() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options
+}
+
+fn read_regular(path: &Path) -> Result<Vec<u8>, StatusCode> {
+    let mut bytes = Vec::new();
+    open_regular(&reading(), path)?.read_to_end(&mut bytes).map_err(|e| io_status(&e))?;
+    Ok(bytes)
+}
+
+fn write_regular(path: &Path, bytes: &[u8]) -> Result<(), StatusCode> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    open_regular(&options, path)?.write_all(bytes).map_err(|e| io_status(&e))
+}
+
 pub(crate) fn io_status(e: &std::io::Error) -> StatusCode {
     match e.kind() {
         std::io::ErrorKind::NotFound => StatusCode::NoSuchFile,
@@ -170,7 +197,7 @@ impl Project {
         }
         if meta.is_file()
             && self.is_settings(local)
-            && let (Some(settings), Ok(bytes)) = (&self.settings, std::fs::read(local))
+            && let (Some(settings), Ok(bytes)) = (&self.settings, read_regular(local))
         {
             attrs.size = Some(settings.view(&bytes).len() as u64);
         }
@@ -262,26 +289,30 @@ impl russh_sftp::server::Handler for Project {
             && self.is_settings(&local)
         {
             let writes = pflags.intersects(OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE);
-            let existing = std::fs::read(&local);
-            if existing.is_err() && !pflags.contains(OpenFlags::CREATE) {
+            let existing = match read_regular(&local) {
+                Ok(bytes) => Some(bytes),
+                Err(StatusCode::NoSuchFile) => None,
+                Err(e) => return Err(e),
+            };
+            if existing.is_none() && !pflags.contains(OpenFlags::CREATE) {
                 return Err(StatusCode::NoSuchFile);
             }
-            if existing.is_ok() && pflags.contains(OpenFlags::EXCLUDE) {
+            if existing.is_some() && pflags.contains(OpenFlags::EXCLUDE) {
                 return Err(StatusCode::Failure);
             }
-            let data = match existing {
-                Ok(bytes) if !pflags.contains(OpenFlags::TRUNCATE) => settings.view(&bytes),
+            let data = match &existing {
+                Some(bytes) if !pflags.contains(OpenFlags::TRUNCATE) => settings.view(bytes),
                 _ => Vec::new(),
             };
-            if writes && !local.exists() {
-                std::fs::write(&local, b"").map_err(|e| io_status(&e))?;
+            if writes && existing.is_none() {
+                write_regular(&local, b"")?;
             }
             return Ok(Handle { id, handle: self.handle(Open::Settings { local, data, written: pflags.contains(OpenFlags::TRUNCATE) }) });
         }
         let writes = pflags.intersects(OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE);
         let file = if writes {
             let local = self.writable(&filename)?;
-            let file = OpenOptions::from(pflags).open(&local).map_err(|e| io_status(&e))?;
+            let file = open_regular(&OpenOptions::from(pflags), &local)?;
             if let Some(mode) = attrs.permissions.filter(|_| pflags.contains(OpenFlags::CREATE)) {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
@@ -289,7 +320,7 @@ impl russh_sftp::server::Handler for Project {
             file
         } else {
             let local = self.resolve(&filename)?;
-            FsFile::open(&local).map_err(|e| io_status(&e))?
+            open_regular(&reading(), &local)?
         };
         Ok(Handle { id, handle: self.handle(Open::File(file)) })
     }
@@ -342,7 +373,7 @@ impl russh_sftp::server::Handler for Project {
         if let Some(Open::Settings { local, data, written: true }) = self.handles.remove(&handle)
             && let Some(settings) = &self.settings
         {
-            std::fs::write(&local, settings.restore_file(&data, &local)).map_err(|e| io_status(&e))?;
+            write_regular(&local, &settings.restore_file(&data, &local))?;
         }
         Ok(ok(id))
     }
@@ -418,8 +449,8 @@ impl russh_sftp::server::Handler for Project {
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<Status, Self::Error> {
         let (from, to) = (self.writable(&oldpath)?, self.writable(&newpath)?);
         if let Some(settings) = self.settings.as_ref().filter(|_| self.is_settings(&to)) {
-            let written = std::fs::read(&from).map_err(|e| io_status(&e))?;
-            std::fs::write(&to, settings.restore_file(&written, &to)).map_err(|e| io_status(&e))?;
+            let written = read_regular(&from)?;
+            write_regular(&to, &settings.restore_file(&written, &to))?;
             std::fs::remove_file(&from).map_err(|e| io_status(&e))?;
             return Ok(ok(id));
         }
@@ -600,7 +631,7 @@ impl russh_sftp::server::Handler for UserContent {
         if !walk.path.is_file() {
             return Err(StatusCode::Failure);
         }
-        let file = FsFile::open(&walk.path).map_err(|e| io_status(&e))?;
+        let file = open_regular(&reading(), &walk.path)?;
         Ok(Handle { id, handle: self.handle(Open::File(file)) })
     }
 
@@ -715,7 +746,7 @@ impl Plugins {
         if relative == Path::new(plugins::MANIFEST) {
             return Ok(plugin.manifest_view(&self.callbacks));
         }
-        let bytes = std::fs::read(local).map_err(|e| io_status(&e))?;
+        let bytes = read_regular(local)?;
         Ok(self.callbacks.plugin_view(&bytes, &plugin.env()))
     }
 
@@ -805,7 +836,7 @@ impl russh_sftp::server::Handler for Plugins {
             let data = self.view(plugin, &relative, &local)?;
             Open::Settings { local, data, written: false }
         } else {
-            Open::File(FsFile::open(&local).map_err(|e| io_status(&e))?)
+            Open::File(open_regular(&reading(), &local)?)
         };
         Ok(Handle { id, handle: self.handle(open) })
     }
@@ -1015,7 +1046,7 @@ impl Sessions {
         if local.is_symlink() {
             return Err(StatusCode::PermissionDenied);
         }
-        let file = OpenOptions::from(pflags).open(&local).map_err(|e| io_status(&e))?;
+        let file = open_regular(&OpenOptions::from(pflags), &local)?;
         if let Some(mode) = attrs.permissions.filter(|_| pflags.contains(OpenFlags::CREATE)) {
             use std::os::unix::fs::PermissionsExt;
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
@@ -1177,7 +1208,9 @@ mod tests {
     use russh_sftp::server::Handler;
 
     fn project() -> (PathBuf, Project) {
-        let dir = std::env::temp_dir().join(format!("ct-sftp-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("ct-sftp-{}-{n}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         for d in ["src", ".git", "node_modules/x", ".claude"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
@@ -1209,6 +1242,51 @@ mod tests {
         names.sort();
         assert_eq!(names, [".claude", "escape", "src"]);
         assert_eq!(p.readdir(9, listing).await.err(), Some(StatusCode::Eof));
+    }
+
+    #[test]
+    fn opening_a_named_pipe_fails_at_once_instead_of_holding_every_mount_of_the_session() {
+        let (dir, mut p) = project();
+        for pipe in ["src/pipe", ".claude/pipe"] {
+            nix::unistd::mkfifo(&dir.join(pipe), nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let results = runtime.block_on(async {
+                let read = p.open(1, "/src/pipe".into(), READ, FileAttributes::empty()).await.err();
+                let write = p.open(2, "/.claude/pipe".into(), OpenFlags::WRITE, FileAttributes::empty()).await.err();
+                let file = p.open(3, "/src/a.rs".into(), READ, FileAttributes::empty()).await.is_ok();
+                (read, write, file)
+            });
+            let _ = tx.send(results);
+        });
+        let (read, write, file) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the open came back");
+        assert_eq!(read, Some(StatusCode::OpUnsupported));
+        assert!(write.is_some());
+        assert!(file);
+    }
+
+    #[test]
+    fn settings_files_that_are_named_pipes_fail_at_once_instead_of_holding_the_mount() {
+        let (dir, _) = project();
+        let mut p = Project::new(&dir, Some(Arc::new(Callbacks::new(&dir))), true).unwrap();
+        for pipe in [".claude/settings.json", ".claude/settings.local.json"] {
+            nix::unistd::mkfifo(&dir.join(pipe), nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let results = runtime.block_on(async {
+                let read = p.open(1, "/.claude/settings.json".into(), READ, FileAttributes::empty()).await.err();
+                let write = p.open(2, "/.claude/settings.local.json".into(), create(), FileAttributes::empty()).await.err();
+                (read, write)
+            });
+            let _ = tx.send(results);
+        });
+        let (read, write) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the open came back");
+        assert_eq!(read, Some(StatusCode::OpUnsupported));
+        assert_eq!(write, Some(StatusCode::OpUnsupported));
     }
 
     #[tokio::test]

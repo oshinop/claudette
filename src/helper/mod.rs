@@ -2,6 +2,7 @@ pub mod builds;
 pub mod config;
 pub mod holder;
 pub mod near;
+pub mod reclaim;
 
 use std::path::PathBuf;
 

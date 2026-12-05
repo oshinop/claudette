@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -106,6 +107,7 @@ const MACOS_PROFILE: &str = r#"(version 1)
 (allow file-read* (subpath (string-append (param "HOME") "/.local")) (subpath (string-append (param "HOME") "/Library/Preferences")) (subpath (param "HELPER")))"#;
 
 const MOUNT_ENDED: &str = "'claudette: a mount of this machine ended on the remote machine (sshfs exited); claude can no longer read the project or save its transcript there'";
+const STORE_ENDED: &str = "'claudette: the mount of the plugin store ended on the remote machine (sshfs exited); claude plugin can no longer read it'";
 
 pub fn mount(cwd: &Path, forwards: &Forwards, delivered: &Delivered) -> Script {
     let Delivered { sftp, user, sessions, plugins, config, desktop, links, .. } = delivered;
@@ -114,7 +116,7 @@ pub fn mount(cwd: &Path, forwards: &Forwards, delivered: &Delivered) -> Script {
     let mut setup = vec![
         format!("W={work}"),
         format!("T={temp}"),
-        "MOUNTS=; WATCH=".to_owned(),
+        "WATCH=".to_owned(),
         "[ -n \"${CLAUDETTE_HELPER:-}\" ] || { echo 'claudette: no helper to serve the session its Claude Code folder' >&2; exit 1; }".to_owned(),
         "mkdir -p \"$W\" \"$HOME/.claude\" || exit 1".to_owned(),
         "mkdir -m 700 \"$T.inbox\" && export CLAUDE_CODE_TMPDIR=\"$T.inbox\" || exit 1".to_owned(),
@@ -138,7 +140,6 @@ pub fn mount(cwd: &Path, forwards: &Forwards, delivered: &Delivered) -> Script {
         "if [ -n \"$(ls -A \"$L\" 2>/dev/null)\" ] && ! mount | grep -qF \" on $L \"; then mv \"$L\" \"$(mktemp -u \"$L.moved.XXXXXX\")\" || exit 1; fi".to_owned(),
         "mkdir -p \"$L\" && mkdir -m 700 \"$T.sessions\" || exit 1".to_owned(),
     ]);
-    let (sshfs, wait) = (sshfs_lines, wait_line);
     let near = |socket: &str, name: &str| {
         let writeback = if name == "sessions" { " --writeback" } else { "" };
         format!("\"$CLAUDETTE_HELPER\" __helper sftp {} \"$T.{name}.warm\"{writeback}", shell_quote(socket))
@@ -147,23 +148,26 @@ pub fn mount(cwd: &Path, forwards: &Forwards, delivered: &Delivered) -> Script {
         "\"$CLAUDETTE_HELPER\" __helper config \"$HOME/.claude\" \"$HOME\" \"$T.laptop\" {} \"$K\" \"$T.sessions\" \"$T.user/.claude\" 2>\"$T.config.log\"",
         shell_quote(&config.sink)
     );
-    let mut mounts: Vec<(&str, &str)> = vec![("\"$M\"", "\"$T"), ("\"$T.sessions\"", "\"$T.sessions"), ("\"$T.config\"", "\"$T.config")];
-    setup.extend(sshfs(near(sftp, "project"), "\"$M\"", "\"$T", "$O"));
-    setup.extend(sshfs(near(sessions, "sessions"), "\"$T.sessions\"", "\"$T.sessions", "$O"));
-    setup.extend(sshfs(helper, "\"$T.config\"", "\"$T.config", "$CO"));
+    let mut mounts: Vec<(&str, &str)> = vec![];
+    let mut sshfs = |setup: &mut Vec<String>, source: String, point: &'static str, prefix: &'static str, options: &str| {
+        setup.extend(sshfs_lines(source, point, prefix, options, mounts.len()));
+        mounts.push((point, prefix));
+    };
+    sshfs(&mut setup, near(sftp, "project"), "\"$M\"", "\"$T", "$O");
+    sshfs(&mut setup, near(sessions, "sessions"), "\"$T.sessions\"", "\"$T.sessions", "$O");
+    sshfs(&mut setup, helper, "\"$T.config\"", "\"$T.config", "$CO");
     if let Some(user) = user {
         setup.push("mkdir -m 700 \"$T.user\" || exit 1".to_owned());
-        setup.extend(sshfs(near(user, "user"), "\"$T.user\"", "\"$T.user", "$O,ro"));
-        mounts.push(("\"$T.user\"", "\"$T.user"));
+        sshfs(&mut setup, near(user, "user"), "\"$T.user\"", "\"$T.user", "$O,ro");
     }
     if let Some(plugins) = plugins {
         setup.push("mkdir -m 700 \"$T.plugins\" || exit 1".to_owned());
-        setup.extend(sshfs(near(plugins, "plugins"), "\"$T.plugins\"", "\"$T.plugins", "$O,ro"));
-        mounts.push(("\"$T.plugins\"", "\"$T.plugins"));
+        sshfs(&mut setup, near(plugins, "plugins"), "\"$T.plugins\"", "\"$T.plugins", "$O,ro");
     }
-    setup.extend(mounts.iter().map(|(point, prefix)| wait(point, prefix)));
+    setup.extend(mounts.iter().map(|(point, prefix)| wait_line(point, prefix)));
     setup.push("for d in \"$L\".moved.*; do [ -d \"$d\" ] && cp -Rn \"$d\"/. \"$T.sessions\"/ && rm -rf \"$d\"; done".to_owned());
-    setup.push(watch_line());
+    let points: Vec<&str> = mounts.iter().map(|(point, _)| *point).collect();
+    setup.push(watch_line(&points, MOUNT_ENDED));
     setup.push("export CLAUDE_CONFIG_DIR=\"$T.config\" CLAUDE_SECURESTORAGE_CONFIG_DIR=".to_owned());
     setup.extend(["if command -v bwrap >/dev/null 2>&1; then".to_owned(), "  exec 9>\"$T.bwrap\"; set -- bwrap --info-fd 9 --dev-bind / /".to_owned()]);
     setup.extend(
@@ -212,10 +216,10 @@ pub fn mount(cwd: &Path, forwards: &Forwards, delivered: &Delivered) -> Script {
     Script { setup: setup.join("\n"), cleanup: steps.join("; "), needs: MOUNT_NEEDS }
 }
 
-fn sshfs_lines(source: String, point: &str, prefix: &str, options: &str) -> Vec<String> {
+fn sshfs_lines(source: String, point: &str, prefix: &str, options: &str, index: usize) -> Vec<String> {
     vec![
         format!("mkfifo {prefix}.fifo\" || exit 1"),
-        format!("{source} <{prefix}.fifo\" | sshfs -f -o \"{options}\" :/ {point} >{prefix}.fifo\" 2>{prefix}.err\" & MOUNTS=\"$MOUNTS $!\""),
+        format!("{source} <{prefix}.fifo\" | sshfs -f -o \"{options}\" :/ {point} >{prefix}.fifo\" 2>{prefix}.err\" & P{index}=$!"),
     ]
 }
 
@@ -226,14 +230,46 @@ fn wait_line(point: &str, prefix: &str) -> String {
     )
 }
 
-fn watch_line() -> String {
+const MOUNT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const GRACEFUL_UNMOUNT: Duration = Duration::from_secs(3);
+const UNMOUNT_POLL: Duration = Duration::from_millis(50);
+
+fn seconds(d: Duration) -> String {
+    format!("{}", d.as_secs_f64())
+}
+
+fn watch_line(points: &[&str], ended: &str) -> String {
+    let servers: String = (0..points.len()).map(|i| format!("N{i}=$(pgrep -P \"$P{i}\" 2>/dev/null | tr '\\n' ' '); ")).collect();
+    let forced = |i: usize, point: &str| format!("kill $N{i} 2>/dev/null; ( {} ) >/dev/null 2>&1 & ", force_unmount_line(point));
+    let abandoned: String = points.iter().enumerate().map(|(i, point)| forced(i, point)).collect();
+    let checks: String = points
+        .iter()
+        .enumerate()
+        .map(|(i, point)| {
+            format!(
+                "if [ -n \"$P{i}\" ] && ended \"$P{i}\" \"$N{i}\"; then kill $P{i} 2>/dev/null; {forced}[ -e \"$T.ending\" ] || {{ if [ -t 2 ]; then : >\"$T.unmounted\"; else echo {ended} >&2; fi; }}; P{i}=; fi; ",
+                forced = forced(i, point)
+            )
+        })
+        .collect();
+    let all: String = (0..points.len()).map(|i| format!("$P{i}")).collect();
     format!(
-        "( trap 'kill $S 2>/dev/null; exit 0' TERM; while :; do sleep 2 & S=$!; wait $S; for m in $MOUNTS; do kill -0 \"$m\" 2>/dev/null || {{ [ -e \"$T.ending\" ] || {{ if [ -t 2 ]; then : >\"$T.unmounted\"; else echo {MOUNT_ENDED} >&2; fi; }}; exit 0; }}; done; done ) >/dev/null & WATCH=$!"
+        "( {servers}trap 'kill $S 2>/dev/null; [ -e \"$T.ending\" ] || {{ {abandoned}}}; exit 0' TERM HUP; ended() {{ kill -0 \"$1\" 2>/dev/null || return 0; for n in $2; do kill -0 \"$n\" 2>/dev/null || return 0; done; return 1; }}; while :; do sleep {interval} & S=$!; wait $S; {checks}[ -n \"{all}\" ] || exit 0; done ) >/dev/null & WATCH=$!",
+        interval = seconds(MOUNT_CHECK_INTERVAL)
     )
 }
 
+fn force_unmount_line(point: &str) -> String {
+    format!("fusermount3 -u -z {point} || fusermount -u -z {point} || umount -f {point} || diskutil unmount force {point}")
+}
+
 fn unmount_line(point: &str) -> String {
-    format!("fusermount3 -u -z {point} 2>/dev/null || fusermount -u -z {point} 2>/dev/null || umount {point} 2>/dev/null || diskutil unmount force {point} >/dev/null 2>&1")
+    let ticks = GRACEFUL_UNMOUNT.as_millis() / UNMOUNT_POLL.as_millis();
+    format!(
+        "{{ fusermount3 -u -z {point} 2>/dev/null || fusermount -u -z {point} 2>/dev/null || umount {point} 2>/dev/null; }} & U=$!; i=0; while kill -0 $U 2>/dev/null && [ $i -lt {ticks} ]; do i=$((i+1)); sleep {poll}; done; if kill -0 $U 2>/dev/null; then ( {force} ) >/dev/null 2>&1 & elif ! wait $U; then ( {force} ) >/dev/null 2>&1; fi",
+        poll = seconds(UNMOUNT_POLL),
+        force = force_unmount_line(point)
+    )
 }
 
 pub fn store_dir(run: &str) -> String {
@@ -244,18 +280,26 @@ pub fn store(forwards: &Forwards, store: &str) -> Script {
     let dir = shell_quote(&store_dir(&forwards.run));
     let mut setup = vec![
         format!("T={}", run_prefix(&forwards.run)),
-        "MOUNTS=".to_owned(),
+        "WATCH=".to_owned(),
         "mkdir -m 700 \"$T.store\" || exit 1".to_owned(),
         "O=passive,uid=$(id -u),gid=$(id -g),cache=no,entry_timeout=0,negative_timeout=0,attr_timeout=0".to_owned(),
         "[ \"$(uname)\" = Darwin ] && O=\"$O,nolocalcaches,noappledouble,volname=claudette-plugins\"".to_owned(),
     ];
-    setup.extend(sshfs_lines(crate::helper::relay_command(store), "\"$T.store\"", "\"$T.store", "$O"));
+    setup.extend(sshfs_lines(crate::helper::relay_command(store), "\"$T.store\"", "\"$T.store", "$O", 0));
     setup.push(wait_line("\"$T.store\"", "\"$T.store"));
+    setup.push(watch_line(&["\"$T.store\""], STORE_ENDED));
     setup.push(format!("export CLAUDE_CONFIG_DIR={dir}/config CLAUDE_SECURESTORAGE_CONFIG_DIR="));
     setup.push(format!("cd {dir}/project || exit 1"));
-    let mut remove = vec!["\"$T.store.fifo\"".to_owned(), "\"$T.store.err\"".to_owned()];
+    let mut remove: Vec<String> = ["\"$T.store.fifo\"", "\"$T.store.err\"", "\"$T.ending\"", "\"$T.unmounted\""].map(str::to_owned).to_vec();
     remove.extend(forwards.list.iter().map(|f| shell_quote(&f.remote)).chain(forwards.files.iter().map(|f| shell_quote(&f.remote))));
-    let cleanup = ["cd /".to_owned(), unmount_line("\"$T.store\""), "rmdir \"$T.store\" 2>/dev/null".to_owned(), format!("rm -f {}", remove.join(" "))];
+    let cleanup = [
+        "touch \"$T.ending\"; kill $WATCH 2>/dev/null".to_owned(),
+        format!("[ -e \"$T.unmounted\" ] && echo {STORE_ENDED} >&2"),
+        "cd /".to_owned(),
+        unmount_line("\"$T.store\""),
+        "rmdir \"$T.store\" 2>/dev/null".to_owned(),
+        format!("rm -f {}", remove.join(" ")),
+    ];
     Script { setup: setup.join("\n"), cleanup: cleanup.join("; "), needs: STORE_NEEDS }
 }
 
@@ -328,11 +372,86 @@ mod tests {
 
     #[test]
     fn stopping_the_mount_watcher_lets_the_session_end_at_once() {
-        let script = format!("MOUNTS=$$; T=/nonexistent/t\n{}\nsleep 0.2; kill $WATCH", watch_line());
+        let script = format!("sleep 5 & P0=$!; T=/nonexistent/t\n{}\nsleep 0.2; kill $WATCH $P0", watch_line(&["\"$T.point\""], MOUNT_ENDED));
         let started = std::time::Instant::now();
         let out = std::process::Command::new("sh").arg("-c").arg(&script).output().expect("sh runs");
         assert!(out.status.success());
         assert!(started.elapsed() < std::time::Duration::from_millis(1500), "the session's stderr stayed open for {:?}", started.elapsed());
+    }
+
+    fn watched(steps: &str) -> (String, String, Vec<String>, std::path::PathBuf) {
+        let base = crate::ssh::tests::tempdir();
+        let fake = base.join("bin");
+        std::fs::create_dir(&fake).unwrap();
+        let log = base.join("unmounted");
+        std::fs::write(fake.join("fusermount3"), format!("#!/bin/sh\necho \"$@\" >>{}\n", shell_quote(log.to_str().unwrap()))).unwrap();
+        std::fs::set_permissions(fake.join("fusermount3"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let script = format!(
+            "T={t}\nsh -c 'sleep 30 & sleep 30' & P0=$!\nsh -c 'sleep 30 & sleep 30' & P1=$!\nsleep 0.3\nC0=$(pgrep -P $P0); C1=$(pgrep -P $P1)\n{watch}\nsleep 0.3\n{steps}\nkill -0 $P0 2>/dev/null && echo alive: sshfs\nfor c in $C0 $C1; do kill -0 $c 2>/dev/null && echo alive: server; done\nkill -0 $WATCH 2>/dev/null && echo alive: watcher\nkill $P0 $P1 $C0 $C1 $WATCH 2>/dev/null; true",
+            t = shell_quote(base.join("t").to_str().unwrap()),
+            watch = watch_line(&["\"$T.project\"", "\"$T.config\""], MOUNT_ENDED),
+        );
+        let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap_or_default());
+        let out = std::process::Command::new("sh").arg("-c").arg(&script).env("PATH", path).output().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut unmounted: Vec<String> = std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_owned).collect();
+        unmounted.sort();
+        let t = base.join("t");
+        let _ = std::fs::remove_dir_all(base);
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned(), unmounted, t)
+    }
+
+    #[test]
+    fn a_mount_whose_sshfs_or_whose_server_dies_is_unmounted_and_what_is_left_of_it_stopped() {
+        let (stdout, stderr, unmounted, t) = watched(&format!("kill -9 $C0 $P1\nsleep {}", MOUNT_CHECK_INTERVAL.as_secs() + 1));
+        assert_eq!(stdout, "");
+        assert_eq!(stderr.matches("a mount of this machine ended").count(), 2);
+        assert_eq!(unmounted, [format!("-u -z {}.config", t.display()), format!("-u -z {}.project", t.display())]);
+    }
+
+    #[test]
+    fn a_watcher_stopped_before_the_session_ends_stops_the_servers_and_forces_the_mounts() {
+        let (stdout, stderr, unmounted, t) = watched("kill $WATCH $P0 $P1\nsleep 0.5");
+        assert_eq!(stdout, "");
+        assert!(!stderr.contains("a mount of this machine ended"), "{stderr}");
+        assert_eq!(unmounted, [format!("-u -z {}.config", t.display()), format!("-u -z {}.project", t.display())]);
+    }
+
+    #[test]
+    fn a_plugin_command_whose_store_server_dies_gets_the_store_unmounted_instead_of_hanging() {
+        let base = crate::ssh::tests::tempdir();
+        let fake = base.join("bin");
+        std::fs::create_dir(&fake).unwrap();
+        let q = |p: &std::path::Path| shell_quote(p.to_str().unwrap());
+        let (log, server) = (base.join("unmounted"), base.join("server"));
+        let tools = [
+            ("fusermount3", format!("echo \"$@\" >>{}", q(&log))),
+            ("sshfs", format!("sleep 60 &\necho $! >{}\nmkdir \"$5/project\"\nsleep 60", q(&server))),
+            ("mount", "for d in \"$(cd /tmp && pwd -P)\"/claudette-*.store; do [ -d \"$d/project\" ] && echo \"x on $d (fake)\"; done; true".to_owned()),
+            ("helper", "exec cat >/dev/null 2>/dev/null".to_owned()),
+            ("claude", format!("sleep 0.5\nkill $(cat {})\ni=0; until grep -q store {} 2>/dev/null; do i=$((i+1)); [ $i -gt 100 ] && exit 9; sleep 0.05; done", q(&server), q(&log))),
+        ];
+        for (name, body) in tools {
+            std::fs::write(fake.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(fake.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let forwards = Forwards::new();
+        let config = crate::ssh::tests::config(fake.join("claude").to_str().unwrap(), &["ssh"]);
+        let command = crate::ssh::claude_command(&config, &store(&forwards, "socket"), &[]);
+        let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap_or_default());
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("PATH", path)
+            .env(crate::helper::HELPER_ENV, fake.join("helper"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(format!("{}/project", store_dir(&forwards.run)));
+        let _ = std::fs::remove_dir(store_dir(&forwards.run));
+        let _ = std::fs::remove_dir_all(base);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains("plugin store"), "{stderr}");
     }
 
     #[test]

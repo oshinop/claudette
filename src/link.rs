@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PROTOCOL: u32 = 1;
 const MAX_FRAME: usize = 16 << 20;
 const MAX_UNACKED: usize = 64 << 20;
+pub const STALLED_WRITE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub const STDIO: u32 = 0;
 pub const STDERR: u32 = 1;
@@ -154,6 +155,20 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Resul
 
 type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
+async fn write_out(writer: &mut Writer, bytes: &[u8]) -> std::io::Result<()> {
+    let stalled = || std::io::Error::new(std::io::ErrorKind::TimedOut, "the other machine stopped taking frames");
+    let mut sent = 0;
+    while sent < bytes.len() {
+        match tokio::time::timeout(STALLED_WRITE, writer.write(&bytes[sent..])).await {
+            Ok(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(Ok(n)) => sent += n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(stalled()),
+        }
+    }
+    tokio::time::timeout(STALLED_WRITE, writer.flush()).await.map_err(|_| stalled())?
+}
+
 struct Out {
     writer: Option<Writer>,
     next: u64,
@@ -164,6 +179,7 @@ struct Out {
 pub struct Link {
     out: tokio::sync::Mutex<Out>,
     room: tokio::sync::watch::Sender<u64>,
+    lost: tokio::sync::Notify,
     received: AtomicU64,
     acked: AtomicU64,
 }
@@ -173,6 +189,7 @@ impl Default for Link {
         Link {
             out: tokio::sync::Mutex::new(Out { writer: None, next: 1, unacked: VecDeque::new(), bytes: 0 }),
             room: tokio::sync::watch::channel(0).0,
+            lost: tokio::sync::Notify::new(),
             received: AtomicU64::new(0),
             acked: AtomicU64::new(0),
         }
@@ -196,9 +213,10 @@ impl Link {
             let bytes = frame.encode(seq);
             out.bytes += bytes.len();
             if let Some(writer) = out.writer.as_mut()
-                && (writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err())
+                && write_out(writer, &bytes).await.is_err()
             {
                 out.writer = None;
+                self.lost.notify_waiters();
             }
             out.unacked.push_back((seq, bytes));
             return;
@@ -208,9 +226,10 @@ impl Link {
     pub async fn send_now(&self, frame: &Frame) {
         let mut out = self.out.lock().await;
         if let Some(writer) = out.writer.as_mut()
-            && (writer.write_all(&frame.encode(0)).await.is_err() || writer.flush().await.is_err())
+            && write_out(writer, &frame.encode(0)).await.is_err()
         {
             out.writer = None;
+            self.lost.notify_waiters();
         }
     }
 
@@ -228,9 +247,9 @@ impl Link {
         self.acknowledged(peer_received).await;
         let mut out = self.out.lock().await;
         for (_, bytes) in &out.unacked {
-            writer.write_all(bytes).await?;
+            write_out(&mut writer, bytes).await?;
         }
-        writer.flush().await?;
+        write_out(&mut writer, &[]).await?;
         out.writer = Some(writer);
         Ok(())
     }
@@ -302,6 +321,7 @@ impl Link {
         tokio::select! {
             result = reading => result,
             () = ticking => Ok(()),
+            () = self.lost.notified() => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the connection stopped taking frames")),
         }
     }
 }
@@ -355,6 +375,30 @@ mod tests {
             got.push((seq, frame));
         }
         assert_eq!(got, [(2, Frame::Data(0, vec![1])), (3, Frame::Data(0, vec![2])), (4, Frame::Data(0, vec![3]))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_stops_taking_frames_is_dropped_at_the_stall_limit_and_its_frames_go_again_on_the_next() {
+        let link = std::sync::Arc::new(Link::default());
+        let (_stuck, writer) = tokio::io::duplex(64);
+        link.attach(Box::new(writer), 0).await.unwrap();
+        let (_peer, reader) = tokio::io::duplex(64);
+        let receiving = tokio::spawn({
+            let link = link.clone();
+            async move { link.receive(reader, |_| async {}).await }
+        });
+        let sending = tokio::spawn({
+            let link = link.clone();
+            async move { link.send(&Frame::Data(2, vec![7; 1024])).await }
+        });
+        tokio::time::sleep(STALLED_WRITE - std::time::Duration::from_millis(1)).await;
+        assert!(!sending.is_finished() && !receiving.is_finished());
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        sending.await.unwrap();
+        assert_eq!(receiving.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        let (mut next, writer) = tokio::io::duplex(1 << 16);
+        link.attach(Box::new(writer), 0).await.unwrap();
+        assert_eq!(read_frame(&mut next).await.unwrap(), (1, Frame::Data(2, vec![7; 1024])));
     }
 
     #[test]

@@ -9,6 +9,10 @@ const MOCK = process.env.MOCK_API ?? "http://mockapi:8080";
 const cutTheLink = () => Bun.spawnSync(["pkill", "-f", "__helper connect"]);
 const holdersOnRemote = () => onRemote("pgrep -f '__helper [h]old' | wc -l");
 const runFilesOnRemote = () => onRemote("ls /tmp | grep -c '^claudette-' || true");
+const sshfsOnRemote = () => onRemote("pgrep -x sshfs | wc -l");
+const mountsOnRemote = () => onRemote("mount -t fuse.sshfs | wc -l");
+const workspaceMountsOnRemote = () => onRemote(`mount -t fuse.sshfs | grep -c " on $HOME/.claudette/ws/" || true`);
+const longTurn = async (seconds: number) => scenario([{ tool: "Bash", input: { command: `sleep ${seconds}` } }, { text: "done" }]);
 
 describe("the session helper", () => {
   test("the binary is copied once and cached on the remote machine, and nothing of a run stays behind", async () => {
@@ -72,6 +76,42 @@ describe("the session helper", () => {
     proc.kill("SIGKILL");
     cutTheLink();
     expect(await until(() => holdersOnRemote() === "0" && runFilesOnRemote() === "0", 20_000)).toBe(true);
+  });
+
+  test("a session whose shell on the remote machine is killed leaves no sshfs, mount or run file there", async () => {
+    const dir = project();
+    const id = await longTurn(60);
+    const proc = Bun.spawn(["claudette", "-p", `[[scenario:${id}]] go`, "--allowedTools", "Bash"], { cwd: dir, stdout: "ignore", stderr: "ignore" });
+    expect(await until(() => holdersOnRemote() === "1" && mountsOnRemote() !== "0", 20_000)).toBe(true);
+    onRemote(`kill -9 $(pgrep -P "$(pgrep -f '__helper [h]old')")`);
+    expect(await proc.exited).not.toBe(0);
+    expect(await until(() => sshfsOnRemote() === "0" && mountsOnRemote() === "0" && holdersOnRemote() === "0" && runFilesOnRemote() === "0", 20_000)).toBe(true);
+  });
+
+  test("when a mount's sshfs dies during a session, the mount goes within seconds and the session says so", async () => {
+    const dir = project();
+    const id = await longTurn(8);
+    const proc = Bun.spawn(["claudette", "-p", `[[scenario:${id}]] go`, "--allowedTools", "Bash"], { cwd: dir, stdout: "ignore", stderr: "pipe" });
+    expect(await until(() => workspaceMountsOnRemote() === "1", 20_000)).toBe(true);
+    onRemote(`pkill -9 -f "^sshfs .* :/ $HOME/[.]claudette/ws/"`);
+    expect(await until(() => workspaceMountsOnRemote() === "0", 5_000)).toBe(true);
+    await proc.exited;
+    expect(await new Response(proc.stderr).text()).toContain("a mount of this machine ended on the remote machine");
+    expect(await until(() => sshfsOnRemote() === "0" && mountsOnRemote() === "0", 20_000)).toBe(true);
+  });
+
+  test("a new session stops what earlier claudette sessions left running on the remote machine, and nothing else", async () => {
+    const left = (args: string) => onRemote(`setsid bash -c 'exec -a sshfs sh -c "sleep 600; :" ${args}' </dev/null >/dev/null 2>&1 &`);
+    left(`-f -o passive,uid=1000 :/ $HOME/.claudette/ws/0123456789ab/gone-01234567`);
+    left(`-f -o reconnect remote@elsewhere:/data $HOME/work/client`);
+    const running = (path: string) => onRemote(`pgrep -f '^sshfs .*${path}' | wc -l`);
+    expect(await until(() => running("[.]claudette/ws/0123456789ab/gone") === "1" && running("work/client") === "1")).toBe(true);
+    await Bun.sleep(61_000);
+    const run = Bun.spawnSync(["claudette", "-p", "hi"], { cwd: project(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    expect(run.exitCode, run.stderr.toString()).toBe(0);
+    expect(await until(() => running("[.]claudette/ws/0123456789ab/gone") === "0", 5_000)).toBe(true);
+    expect(running("work/client")).toBe("1");
+    onRemote("pkill -f '^sshfs .*work/client'");
   });
 
   test("a message reaches a session that skips permission prompts, as from its own child", async () => {

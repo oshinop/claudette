@@ -11,7 +11,8 @@
 - Claude Code 2.1.319 或更高版本，以及 POSIX shell；
 - sshd，并且要允许 TCP 转发（`AllowTcpForwarding`，默认开启），经由它联网的[浏览器](usage.md#browsing-through-the-remote-machine)才能使用；
 - 用于挂载项目的 `sshfs`：Linux 上的 `sshfs` 软件包（FUSE 3），或 macOS 上来自 [macFUSE](https://macfuse.github.io) 或 [FUSE-T](https://www.fuse-t.org) 的 sshfs；
-- 沙箱，因为 claude 始终在沙箱中运行：Linux 上使用 bubblewrap（`bwrap`），macOS 上使用内置的 `sandbox-exec`。
+- 沙箱，因为 claude 始终在沙箱中运行：Linux 上使用 bubblewrap（`bwrap`），macOS 上使用内置的 `sandbox-exec`；
+- 用于盯住每个挂载的服务进程的 `pgrep`：Linux 上由 procps 提供，macOS 自带。
 
 以上各项 claudette 都不会安装。会话发现缺少某一项时会停止并指出缺少什么，`claudette +doctor` 会说明缺少的每一项的用途。首次使用时，claudette 会将自身复制到远程机器的 `~/.claudette/bin`（参见[设计](design.md#the-helper)）。
 

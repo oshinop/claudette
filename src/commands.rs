@@ -148,12 +148,14 @@ async fn doctor(config: &Config, prefix: &str, cwd: &Path) -> anyhow::Result<i32
         missing(Need::Claude, "claude");
         code = 1;
     }
-    let sshfs = Need::Sshfs.name(config);
-    if has(Need::Sshfs) {
-        row("✓", &sshfs, "");
-    } else {
-        missing(Need::Sshfs, &sshfs);
-        code = 1;
+    for need in [Need::Sshfs, Need::Pgrep] {
+        let name = need.name(config);
+        if has(need) {
+            row("✓", &name, "");
+        } else {
+            missing(need, &name);
+            code = 1;
+        }
     }
     let sandbox = text!("sandbox", "沙箱");
     if has(Need::Sandbox) {

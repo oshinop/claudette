@@ -84,11 +84,12 @@ pub enum Need {
     Claude,
     Sshfs,
     Sandbox,
+    Pgrep,
 }
 
-pub const ALL_NEEDS: [Need; 3] = [Need::Claude, Need::Sshfs, Need::Sandbox];
-pub const MOUNT_NEEDS: &[Need] = &[Need::Sshfs, Need::Sandbox];
-pub const STORE_NEEDS: &[Need] = &[Need::Sshfs];
+pub const ALL_NEEDS: [Need; 4] = [Need::Claude, Need::Sshfs, Need::Sandbox, Need::Pgrep];
+pub const MOUNT_NEEDS: &[Need] = &[Need::Sshfs, Need::Sandbox, Need::Pgrep];
+pub const STORE_NEEDS: &[Need] = &[Need::Sshfs, Need::Pgrep];
 
 impl Need {
     pub fn name(self, config: &Config) -> String {
@@ -96,6 +97,7 @@ impl Need {
             Need::Claude => config.remote_claude.clone(),
             Need::Sshfs => "sshfs".into(),
             Need::Sandbox => "bubblewrap (bwrap)".into(),
+            Need::Pgrep => "pgrep".into(),
         }
     }
 
@@ -105,6 +107,7 @@ impl Need {
             Need::Claude => has(&config.remote_claude),
             Need::Sshfs => has("sshfs"),
             Need::Sandbox => format!("{{ {} || {}; }}", has("bwrap"), has("sandbox-exec")),
+            Need::Pgrep => has("pgrep"),
         }
     }
 
@@ -113,6 +116,7 @@ impl Need {
             Need::Claude => text!("the Claude Code that runs your sessions; set `remote_claude` if it is installed elsewhere".to_owned(), "运行你的会话的 Claude Code；如果它装在别处，请设置 `remote_claude`".to_owned()),
             Need::Sshfs => text!("claudette mounts your project with it".to_owned(), "claudette 用它挂载你的项目".to_owned()),
             Need::Sandbox => text!("claude only runs inside a sandbox, which is bubblewrap (bwrap) on Linux and sandbox-exec on macOS".to_owned(), "claude 只在沙箱中运行：Linux 上为 bubblewrap（bwrap），macOS 上为 sandbox-exec".to_owned()),
+            Need::Pgrep => text!("claudette watches each mount's server with it, so a mount whose server dies can't hang claude".to_owned(), "claudette 用它盯住每个挂载的服务进程，服务进程退出时挂载不会让 claude 卡住".to_owned()),
         }
     }
 }
@@ -183,10 +187,10 @@ pub struct SocketForward {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn config(remote_claude: &str, ssh: &[&str]) -> Config {
+    pub(crate) fn config(remote_claude: &str, ssh: &[&str]) -> Config {
         Config {
             host: "h".into(),
             ssh: ssh.iter().map(|s| (*s).to_owned()).collect(),
@@ -260,6 +264,30 @@ mod tests {
         let out = std::process::Command::new("/bin/sh").arg("-c").arg(claude_command(&missing_claude, &Script::default(), &[])).env_clear().env("HOME", &home).env("PATH", &empty).output().unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&out.stderr).contains("no-such-claude"));
+    }
+
+    #[test]
+    fn a_remote_without_pgrep_starts_no_session_whose_mounts_it_could_not_watch() {
+        let home = tempdir();
+        let ran = home.join("claude-ran");
+        let fake = home.join("fake-claude");
+        std::fs::write(&fake, format!("#!/bin/sh\ntouch {}\n", shell_quote(ran.to_str().unwrap()))).unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let bin = home.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for tool in ["sshfs", "bwrap"] {
+            std::fs::write(bin.join(tool), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(bin.join(tool), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let config = config(fake.to_str().unwrap(), &["ssh"]);
+        for needs in [MOUNT_NEEDS, STORE_NEEDS] {
+            let script = Script { needs, ..Script::default() };
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(claude_command(&config, &script, &[])).env_clear().env("HOME", &home).env("PATH", &bin).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("missing pgrep"), "{stderr}");
+            assert!(!ran.exists());
+        }
     }
 
     #[test]

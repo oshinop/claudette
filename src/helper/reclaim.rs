@@ -240,7 +240,9 @@ pub fn carry_out(plan: &Plan) {
 }
 
 pub fn remove_run_files(run: &str) {
+    use std::os::unix::fs::MetadataExt;
     let Some(mounts) = output("mount", &[]).map(|text| parse_mounts(&text)) else { return };
+    let Ok(tmp) = std::fs::metadata("/tmp") else { return };
     let Ok(entries) = std::fs::read_dir("/tmp") else { return };
     let mounted: HashSet<String> = mounts.into_iter().filter_map(|m| m.point.rsplit('/').next().map(str::to_owned)).collect();
     let (dotted, dashed) = (format!("claudette-{run}."), format!("claudette-{run}-"));
@@ -250,10 +252,10 @@ pub fn remove_run_files(run: &str) {
             continue;
         }
         let path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = std::fs::remove_dir_all(path);
-        } else {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = std::fs::remove_file(path);
+        } else if std::fs::metadata(&path).is_ok_and(|m| m.dev() == tmp.dev()) {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }

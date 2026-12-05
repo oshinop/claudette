@@ -10,8 +10,10 @@ the remote machine whatever it can:
 - **The near end of each mount** (see [design](design.md#the-near-end-of-a-mount)). What claude reads
   first from a mount comes with the run, answered from the local machine's own server, so the mounts
   come up and claude starts without a round trip. The near end keeps lookups and listings for 10 s
-  and answers absent names from complete listings. It writes transcripts behind, so claude's opens,
-  writes and reads of its own transcript never wait on the local machine.
+  and answers absent names from complete listings. It writes transcripts behind, so once it has a
+  transcript's copy, claude's opens, writes and reads of it don't wait on the local machine. A
+  resumed transcript too large for the warm start is fetched in larger reads than claude's own
+  while claude first reads it.
 - **Everything the run needs arrives first.** The session's settings, appended prompt, MCP
   configuration, the local tools' list and the mounts' warm starts are sent as soon as the
   connection opens, before claude starts.
@@ -71,6 +73,7 @@ runs. Opening a command over the shared connection and seeing it exit takes two 
 | stream-json session: later turn without tools | 0.54 s | 0.55 s |
 | stream-json session: a turn with 3 Bash calls | 0.59 s | 2.19 s |
 | stream-json session: closing | 0.54 s | 1.30 s |
+| stream-json session resuming a 10.9 MB transcript: start to the result of a first turn with one Bash call | | 22.2 s |
 | interface: first screen | 1.19 s | 1.83 s |
 | interface: keystroke to redraw | 534 ms | 527 ms |
 

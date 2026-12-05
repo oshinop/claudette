@@ -1,14 +1,15 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::{Cursor, IsTerminal, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use russh_sftp::protocol::{Attrs, Close, Data, Extended, File, FileAttributes, Fstat, Handle, Init, Name, OpenFlags, Packet, Read, StatusCode, Version};
+use russh_sftp::protocol::{Attrs, Close, Data, Extended, File, FileAttributes, Fstat, Handle, Init, Lstat, Name, OpenFlags, Packet, Read, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 
 use crate::mount::sftp::{LineWriter, OPEN_AS, OpenAs, next_batch};
 use crate::mount::warm::Warm;
@@ -16,19 +17,17 @@ use crate::mount::workdir::PathMap;
 
 const TTL: Duration = Duration::from_secs(10);
 const DRAIN: Duration = Duration::from_secs(10);
-const FETCH_CHUNK: u32 = 1 << 20;
+const FETCH_CHUNK: u32 = 256 << 10;
 const FETCH_WINDOW: u64 = 4;
 const FETCH_MAX: u64 = 8 << 20;
 const WHOLE_MAX: u64 = 64 << 20;
 const KEPT_TAIL: u64 = 1 << 20;
 const PAGE: u64 = 4 << 10;
-const WHOLE_READ: u64 = 128 * PAGE;
+const WHOLE_READ: u64 = u128::BITS as u64 * PAGE;
 const QUEUE_MAX: usize = 16 << 20;
 const MAX_PACKET: u32 = 4 << 20;
 
 const SSH_FXP_VERSION: u8 = 2;
-const SSH_FXP_READ: u8 = 5;
-const SSH_FXP_FSTAT: u8 = 8;
 
 fn norm(path: &str) -> String {
     let mut parts: Vec<&str> = vec![];
@@ -60,14 +59,6 @@ fn part(data: &[u8], at: u64, len: u32) -> Option<&[u8]> {
     let start = usize::try_from(at).unwrap_or(usize::MAX).min(data.len());
     let end = start.saturating_add(len as usize).min(data.len());
     (start < end || len == 0).then(|| &data[start..end])
-}
-
-fn read_or_fstat_of(raw: &Bytes) -> Option<&[u8]> {
-    if !matches!(raw.first(), Some(&SSH_FXP_READ | &SSH_FXP_FSTAT)) {
-        return None;
-    }
-    let len = u32::from_be_bytes(raw.get(5..9)?.try_into().ok()?) as usize;
-    raw.get(9..9 + len)
 }
 
 fn unix_now() -> u32 {
@@ -105,7 +96,11 @@ impl<T> Fresh<T> {
     }
 
     fn get(&self) -> Option<&T> {
-        (self.at.elapsed() < TTL).then_some(&self.value)
+        self.as_of(Instant::now())
+    }
+
+    fn as_of(&self, now: Instant) -> Option<&T> {
+        (now.duration_since(self.at) < TTL).then_some(&self.value)
     }
 }
 
@@ -190,35 +185,49 @@ impl Kept {
     }
 
     fn edit<T>(&mut self, change: impl FnOnce(&mut Tail) -> T) -> T {
-        let mut tail = Tail { base: self.base, file: Cursor::new(std::mem::take(&mut self.data)) };
+        let mut tail = Tail { base: self.base, at: 0, data: std::mem::take(&mut self.data) };
         let changed = change(&mut tail);
-        self.data = tail.file.into_inner();
+        self.data = tail.data;
         changed
     }
 }
 
 struct Tail {
     base: u64,
-    file: Cursor<Vec<u8>>,
+    at: u64,
+    data: Vec<u8>,
 }
 
 impl Write for Tail {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        Write::write(&mut self.file, bytes)
+        let end = self.at + bytes.len() as u64;
+        let skipped = self.base.saturating_sub(self.at).min(bytes.len() as u64) as usize;
+        if skipped < bytes.len() {
+            let start = (self.at.max(self.base) - self.base) as usize;
+            let stop = (end - self.base) as usize;
+            if self.data.len() < stop {
+                self.data.resize(stop, 0);
+            }
+            self.data[start..stop].copy_from_slice(&bytes[skipped..]);
+        }
+        self.at = end;
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Write::flush(&mut self.file)
+        Ok(())
     }
 }
 
 impl Seek for Tail {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        let to = match to {
-            SeekFrom::Start(at) => SeekFrom::Start(at.checked_sub(self.base).ok_or(std::io::ErrorKind::InvalidInput)?),
-            relative => relative,
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => (self.base + self.data.len() as u64).checked_add_signed(by),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
         };
-        Ok(self.file.seek(to)? + self.base)
+        self.at = at.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
     }
 }
 
@@ -232,6 +241,20 @@ struct Remote {
     path: String,
     writes: bool,
     head: Option<u128>,
+}
+
+impl Remote {
+    fn reads_head(&mut self, offset: u64, len: u32) -> bool {
+        let Some(head) = self.head.as_mut() else { return false };
+        for page in offset / PAGE..(offset + u64::from(len)).div_ceil(PAGE).min(WHOLE_READ / PAGE) {
+            *head |= 1 << page;
+        }
+        if *head != u128::MAX {
+            return false;
+        }
+        self.head = None;
+        true
+    }
 }
 
 struct Whole {
@@ -257,10 +280,12 @@ enum Then {
     MadeDir(String),
     Behind(String),
     OpenedBehind { handle: String, path: String },
+    OpenedThrough(String),
     FetchOpen(String),
     FetchRead(String, u64),
     FetchStat(String),
     Touched(String),
+    Untouched { path: String, mtime: Option<u32> },
 }
 
 struct Pending {
@@ -278,28 +303,28 @@ struct Fetch {
     next: u64,
     waiting: usize,
     done: bool,
-    epoch: u64,
     wanted: Wanted,
     held: VecDeque<Bytes>,
 }
 
 enum Wanted {
     Open { id: u32, pflags: OpenFlags, attrs: FileAttributes, raw: Bytes, seed: Option<Bytes> },
-    Read(String),
+    Read { lasting: bool },
 }
 
 impl Fetch {
     fn limit(&self) -> u64 {
         match self.wanted {
             Wanted::Open { .. } => FETCH_MAX,
-            Wanted::Read(_) => WHOLE_MAX,
+            Wanted::Read { .. } => WHOLE_MAX,
         }
     }
 
-    fn holds(&self, raw: &Bytes) -> bool {
-        match &self.wanted {
-            Wanted::Open { .. } => true,
-            Wanted::Read(reader) => read_or_fstat_of(raw) == Some(reader.as_bytes()),
+    fn holds(&self, packet: Option<&Packet>) -> bool {
+        match (&self.wanted, packet) {
+            (Wanted::Open { .. }, _) => true,
+            (Wanted::Read { .. }, Some(Packet::Read(Read { handle, .. }) | Packet::Fstat(Fstat { handle, .. }))) => *handle == self.handle,
+            (Wanted::Read { .. }, _) => false,
         }
     }
 }
@@ -388,6 +413,10 @@ impl Near {
         self.pending.is_empty() && self.fetch.is_none()
     }
 
+    fn client_left(&mut self) {
+        self.fetch.take_if(|fetch| matches!(fetch.wanted, Wanted::Read { .. }));
+    }
+
     fn congested(&self) -> bool {
         self.queue.bytes.load(Ordering::Relaxed) > QUEUE_MAX
     }
@@ -447,16 +476,25 @@ impl Near {
     fn forget(&mut self, path: &str) {
         self.epoch += 1;
         self.cache.forget(path);
-        self.whole.take_if(|whole| whole.value.path == path);
+        self.drop_whole(|whole| whole == path);
+    }
+
+    fn drop_whole(&mut self, gone: impl Fn(&str) -> bool) {
+        self.whole.take_if(|whole| gone(&whole.value.path));
+        if let Some(Fetch { path, wanted: Wanted::Read { lasting }, .. }) = self.fetch.as_mut()
+            && gone(path)
+        {
+            *lasting = false;
+        }
     }
 
     fn from_client(&mut self, raw: Bytes) {
-        self.whole.take_if(|whole| whole.get().is_none());
-        if let Some(fetch) = self.fetch.as_mut().filter(|fetch| fetch.holds(&raw)) {
+        let packet = Packet::try_from(&mut raw.clone()).ok();
+        if let Some(fetch) = self.fetch.as_mut().filter(|fetch| fetch.holds(packet.as_ref())) {
             fetch.held.push_back(raw);
             return;
         }
-        let Ok(packet) = Packet::try_from(&mut raw.clone()) else { return self.unknown(&raw) };
+        let Some(packet) = packet else { return self.unknown(&raw) };
         match packet {
             Packet::Init(_) => self.init(),
             Packet::Lstat(r) => self.lstat(r.id, norm(&r.path), &raw),
@@ -487,12 +525,6 @@ impl Near {
             }
             Packet::RealPath(r) => self.forward(Some(r.id), &raw, Then::Pass),
             Packet::ReadLink(r) => self.forward(Some(r.id), &raw, Then::Pass),
-            Packet::Extended(r) => {
-                self.epoch += 1;
-                self.cache = Cache::default();
-                self.whole = None;
-                self.forward(Some(r.id), &raw, Then::Pass);
-            }
             _ => self.unknown(&raw),
         }
     }
@@ -504,7 +536,7 @@ impl Near {
         let id = u32::from_be_bytes(raw[1..5].try_into().expect("4 bytes"));
         self.epoch += 1;
         self.cache = Cache::default();
-        self.whole = None;
+        self.drop_whole(|_| true);
         self.forward(Some(id), raw, Then::Pass);
     }
 
@@ -626,7 +658,8 @@ impl Near {
             }
             return self.open_kept_now(id, path, pflags, attrs);
         }
-        match self.cache.lookup(&path) {
+        let read = self.whole.as_ref().and_then(Fresh::get).filter(|whole| whole.path == path).map(|whole| Some(whole.attrs.clone()));
+        match self.cache.lookup(&path).or(read) {
             Some(None) if !pflags.contains(OpenFlags::CREATE) => self.status(id, StatusCode::NoSuchFile),
             Some(None) if split(&path).is_some_and(|(dir, _)| self.cache.is_dir(dir)) => {
                 self.kept.insert(path.clone(), Kept::new(attrs.permissions.unwrap_or(0o644)));
@@ -667,7 +700,7 @@ impl Near {
         let handle = self.new_handle();
         let through = writes || partial;
         if through && let Ok(request) = russh_sftp::ser::to_bytes(&OpenAs { handle: handle.clone(), filename: path.clone(), pflags, attrs }) {
-            let then = if writes { Then::OpenedBehind { handle: handle.clone(), path: path.clone() } } else { Then::Pass };
+            let then = if writes { Then::OpenedBehind { handle: handle.clone(), path: path.clone() } } else { Then::OpenedThrough(handle.clone()) };
             self.send_own(then, |id| Packet::Extended(Extended { id, request: OPEN_AS.into(), data: request.to_vec() }));
         }
         self.local.insert(handle.clone(), Local::Kept { path, lines: writes.then(|| LineWriter::new(pflags, size)), failed: None, through });
@@ -675,9 +708,7 @@ impl Near {
     }
 
     fn start_fetch(&mut self, path: String, existing: FileAttributes, wanted: Wanted) {
-        if self.fetch.is_some() {
-            self.end_fetch(false);
-        }
+        self.end_fetch(false);
         let handle = self.new_handle();
         let Ok(request) = russh_sftp::ser::to_bytes(&OpenAs { handle: handle.clone(), filename: path.clone(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }) else {
             if let Wanted::Open { id, raw, .. } = wanted {
@@ -688,12 +719,15 @@ impl Near {
         self.send_own(Then::FetchOpen(handle.clone()), |id| Packet::Extended(Extended { id, request: OPEN_AS.into(), data: request.to_vec() }));
         let asked = handle.clone();
         self.send_own(Then::FetchStat(handle.clone()), |id| Packet::Fstat(Fstat { id, handle: asked }));
-        let ahead = matches!(wanted, Wanted::Read(_));
-        let data = Vec::with_capacity(if ahead { existing.len() as usize } else { 0 });
-        self.fetch = Some(Fetch { path, handle, attrs: existing, base: 0, data, next: 0, waiting: 1, done: false, epoch: self.epoch, wanted, held: VecDeque::new() });
-        if ahead {
-            self.fetch_more(FETCH_WINDOW);
-        }
+        self.fetch = Some(Fetch { path, handle, attrs: existing, base: 0, data: vec![], next: 0, waiting: 1, done: false, wanted, held: VecDeque::new() });
+    }
+
+    fn fetch_reader(&mut self, handle: String, path: String, read: Bytes) {
+        self.whole = None;
+        let asked = handle.clone();
+        self.send_own(Then::FetchStat(handle.clone()), |id| Packet::Fstat(Fstat { id, handle: asked }));
+        self.fetch = Some(Fetch { path, handle, attrs: FileAttributes::empty(), base: 0, data: vec![], next: 0, waiting: 1, done: false, wanted: Wanted::Read { lasting: true }, held: VecDeque::from([read]) });
+        self.fetch_more(FETCH_WINDOW);
     }
 
     fn fetch_more(&mut self, reads: u64) {
@@ -742,15 +776,11 @@ impl Near {
         fetch.attrs = now.attrs;
         let open = match &mut fetch.wanted {
             Wanted::Open { pflags, seed, .. } => Some((pflags.contains(OpenFlags::APPEND), seed.take().filter(|seed| unchanged && size == seed.len() as u64))),
-            Wanted::Read(_) => None,
+            Wanted::Read { .. } => None,
         };
         match open {
-            None => {
-                if fetch.waiting == 0 {
-                    let done = fetch.done;
-                    self.end_fetch(done);
-                }
-            }
+            None if size > WHOLE_MAX => self.end_fetch(false),
+            None => fetch.data.reserve(size as usize),
             Some((_, Some(seed))) => {
                 fetch.data = Vec::from(seed);
                 self.end_fetch(true);
@@ -770,25 +800,28 @@ impl Near {
     fn end_fetch(&mut self, complete: bool) {
         let Some(mut fetch) = self.fetch.take() else { return };
         let held = std::mem::take(&mut fetch.held);
-        let handle = fetch.handle.clone();
-        self.send_own(Then::Pass, |id| Packet::Close(Close { id, handle }));
         let complete = complete && !(fetch.base > 0 && fetch.data.is_empty());
         match fetch.wanted {
-            Wanted::Open { id, pflags, attrs, .. } if complete => {
-                self.kept.insert(fetch.path.clone(), Kept { base: fetch.base, data: fetch.data, attrs: fetch.attrs });
-                self.open_kept_now(id, fetch.path, pflags, attrs);
+            Wanted::Open { id, pflags, attrs, raw, .. } => {
+                let handle = fetch.handle;
+                self.send_own(Then::Pass, |id| Packet::Close(Close { id, handle }));
+                if complete {
+                    self.kept.insert(fetch.path.clone(), Kept { base: fetch.base, data: fetch.data, attrs: fetch.attrs });
+                    self.open_kept_now(id, fetch.path, pflags, attrs);
+                } else {
+                    self.write_through(id, fetch.path, &raw);
+                }
             }
-            Wanted::Open { id, raw, .. } => self.write_through(id, fetch.path, &raw),
-            Wanted::Read(reader) if complete && fetch.epoch == self.epoch => {
+            Wanted::Read { lasting } if complete => {
                 let mut attrs = fetch.attrs;
                 attrs.size = Some(fetch.data.len() as u64);
                 let data = Bytes::from(fetch.data);
-                if self.remote_files.contains_key(&reader) {
-                    self.local.insert(reader, Local::Snapshot { data: data.clone(), attrs: attrs.clone() });
+                if lasting {
+                    self.whole = Some(Fresh::new(Whole { path: fetch.path, data: data.clone(), attrs: attrs.clone() }));
                 }
-                self.whole = Some(Fresh::new(Whole { path: fetch.path, data, attrs }));
+                self.local.insert(fetch.handle, Local::Snapshot { data, attrs });
             }
-            Wanted::Read(_) => {}
+            Wanted::Read { .. } => {}
         }
         for raw in held {
             self.from_client(raw);
@@ -799,6 +832,7 @@ impl Near {
         let (base, data): (u64, &[u8]) = match self.local.get(handle) {
             None => return self.read_remote(id, handle, offset, len, raw),
             Some(Local::Snapshot { data, .. }) => (0, &data[..]),
+            Some(Local::Kept { failed: Some(code), lines: None, .. }) => return self.status(id, *code),
             Some(Local::Kept { path, .. }) => match self.kept.get(path) {
                 Some(kept) => (kept.base, &kept.data[..]),
                 None => return self.status(id, StatusCode::Failure),
@@ -819,42 +853,20 @@ impl Near {
     }
 
     fn read_remote(&mut self, id: u32, handle: &str, offset: u64, len: u32, raw: &Bytes) {
-        if self.reads_whole(handle, offset, len)
-            && let Some(fetch) = self.fetch.as_mut()
+        if let Some(remote) = self.remote_files.get_mut(handle)
+            && remote.reads_head(offset, len)
+            && self.fetch.is_none()
         {
-            return fetch.held.push_back(raw.clone());
+            let path = remote.path.clone();
+            return self.fetch_reader(handle.to_owned(), path, raw.clone());
         }
         self.forward(Some(id), raw, Then::Pass);
-    }
-
-    fn reads_whole(&mut self, handle: &str, offset: u64, len: u32) -> bool {
-        let Some(remote) = self.remote_files.get_mut(handle) else { return false };
-        let Some(head) = remote.head.as_mut() else { return false };
-        for page in offset / PAGE..(offset + u64::from(len)).div_ceil(PAGE).min(WHOLE_READ / PAGE) {
-            *head |= 1 << page;
-        }
-        if *head != u128::MAX || self.fetch.is_some() {
-            return false;
-        }
-        remote.head = None;
-        let path = remote.path.clone();
-        match self.cache.lookup(&path) {
-            Some(Some(existing)) if existing.is_regular() && (WHOLE_READ..=WHOLE_MAX).contains(&existing.len()) => {
-                self.start_fetch(path, existing, Wanted::Read(handle.to_owned()));
-                self.fetch.is_some()
-            }
-            _ => false,
-        }
     }
 
     fn write(&mut self, id: u32, handle: String, offset: u64, data: &[u8], raw: &Bytes) {
         let act = match self.local.get_mut(&handle) {
             None => Act::Through(self.remote_files.get(&handle).map(|remote| remote.path.clone())),
             Some(Local::Kept { path, lines: Some(lines), failed: None, .. }) => match (self.kept.get_mut(path.as_str()), self.writeback.as_ref()) {
-                (Some(kept), Some(paths)) if offset < kept.base && lines.seeks(offset) => {
-                    let _ = kept.edit(|file| lines.flush(paths, file, true));
-                    Act::Through(None)
-                }
                 (Some(kept), Some(paths)) => {
                     let written = kept.edit(|file| lines.write(paths, file, offset, data));
                     kept.touch();
@@ -869,6 +881,9 @@ impl Near {
     }
 
     fn close(&mut self, id: u32, handle: String, raw: &Bytes) {
+        if self.fetching(&handle) {
+            self.end_fetch(false);
+        }
         let act = match self.local.remove(&handle) {
             None => return self.forward(Some(id), raw, Then::Close(handle)),
             Some(Local::Snapshot { .. }) if self.remote_files.contains_key(&handle) => return self.forward(Some(id), raw, Then::Close(handle)),
@@ -933,10 +948,9 @@ impl Near {
 
     fn setstat(&mut self, id: u32, path: String, attrs: &FileAttributes, raw: &Bytes) {
         let Some(kept) = self.kept.get_mut(&path) else {
-            if attrs.size.is_none()
-                && let Some(whole) = self.whole.as_mut().filter(|whole| whole.value.path == path)
-            {
-                whole.value.attrs.mtime = attrs.mtime.or(whole.value.attrs.mtime);
+            if attrs.size.is_none() && self.whole.as_ref().is_some_and(|whole| whole.value.path == path) {
+                let asked = path.clone();
+                self.send_own(Then::Untouched { path: path.clone(), mtime: attrs.mtime }, |id| Packet::Lstat(Lstat { id, path: asked }));
                 self.epoch += 1;
                 self.cache.forget(&path);
                 return self.forward(Some(id), raw, Then::Touched(path));
@@ -966,7 +980,7 @@ impl Near {
         self.epoch += 1;
         for path in paths {
             if below { self.cache.forget_below(path) } else { self.cache.forget(path) }
-            self.whole.take_if(|whole| whole.value.path == *path || (below && whole.value.path.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'))));
+            self.drop_whole(|whole| whole == path || (below && whole.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'))));
         }
     }
 
@@ -1110,6 +1124,20 @@ impl Near {
                 self.epoch += 1;
                 self.cache.forget(&path);
             }
+            Then::Untouched { path, mtime } => {
+                let same = |whole: &Whole| matches!(&packet, Some(Packet::Attrs(now)) if now.attrs.size == whole.attrs.size && now.attrs.mtime == whole.attrs.mtime);
+                self.whole.take_if(|whole| whole.value.path == path && !same(&whole.value));
+                if let Some(whole) = self.whole.as_mut().filter(|whole| whole.value.path == path) {
+                    whole.value.attrs.mtime = mtime.or(whole.value.attrs.mtime);
+                }
+            }
+            Then::OpenedThrough(handle) => {
+                if !is_ok(&packet)
+                    && let Some(Local::Kept { failed, .. }) = self.local.get_mut(&handle)
+                {
+                    failed.get_or_insert(status_of(&packet));
+                }
+            }
         }
         if let Some(client) = pending.client {
             let _ = self.to_client.send(with_id(&raw, client));
@@ -1184,13 +1212,18 @@ async fn relay(socket: &str, warm: Warm, writeback: bool) -> i32 {
     let mut near = Near::new(warm, writeback, to_client, to_server, queue.clone());
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else { return 1 };
-    let mut until: Option<tokio::time::Instant> = None;
+    let mut until: Option<Instant> = None;
     let terminated = loop {
+        let stale = near.whole.as_ref().map(|whole| whole.at + TTL);
         tokio::select! {
             packet = from_client.recv(), if until.is_none() && !near.congested() => match packet {
                 Some(packet) => near.from_client(packet),
-                None => until = Some(tokio::time::Instant::now() + DRAIN),
+                None => {
+                    near.client_left();
+                    until = Some(Instant::now() + DRAIN);
+                }
             },
+            () = async { match stale { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => near.whole = None,
             () = queue.drained.notified(), if near.congested() => {}
             packet = from_server.recv() => match packet {
                 Some(packet) => near.from_server(packet),
@@ -1227,7 +1260,7 @@ async fn relay(socket: &str, warm: Warm, writeback: bool) -> i32 {
 mod tests {
     use super::*;
     use crate::mount::warm::{Plan, snapshot};
-    use russh_sftp::protocol::{Lstat, Open, SetStat, Write};
+    use russh_sftp::protocol::{Lstat, MkDir, Open, SetStat, Write};
     use tokio::io::DuplexStream;
 
     const APPEND: OpenFlags = OpenFlags::WRITE.union(OpenFlags::CREATE).union(OpenFlags::APPEND);
@@ -1238,6 +1271,7 @@ mod tests {
         server: mpsc::UnboundedReceiver<Bytes>,
         conn: DuplexStream,
         next: u32,
+        reads: usize,
     }
 
     impl Rig {
@@ -1246,7 +1280,7 @@ mod tests {
             tokio::spawn(russh_sftp::server::run(end, server));
             let (to_client, client) = mpsc::unbounded_channel();
             let (to_server, server) = mpsc::unbounded_channel();
-            Rig { near: Near::new(warm, writeback, to_client, to_server, Arc::default()), client, server, conn, next: 100 }
+            Rig { near: Near::new(warm, writeback, to_client, to_server, Arc::default()), client, server, conn, next: 100, reads: 0 }
         }
 
         fn ask(&mut self, packet: impl FnOnce(u32) -> Packet) -> (u32, usize) {
@@ -1258,18 +1292,28 @@ mod tests {
             (self.next, self.server.len() - before)
         }
 
+        async fn send(&mut self) {
+            while let Ok(bytes) = self.server.try_recv() {
+                self.reads += usize::from(matches!(Packet::try_from(&mut bytes.slice(4..)), Ok(Packet::Read(_))));
+                self.conn.write_all(&bytes).await.unwrap();
+            }
+        }
+
+        async fn step(&mut self) {
+            self.send().await;
+            let len = self.conn.read_u32().await.unwrap();
+            let mut packet = vec![0u8; len as usize];
+            self.conn.read_exact(&mut packet).await.unwrap();
+            self.near.from_server(Bytes::from(packet));
+        }
+
         async fn settle(&mut self) {
             loop {
-                while let Ok(bytes) = self.server.try_recv() {
-                    self.conn.write_all(&bytes).await.unwrap();
-                }
+                self.send().await;
                 if self.near.idle() {
                     return;
                 }
-                let len = self.conn.read_u32().await.unwrap();
-                let mut packet = vec![0u8; len as usize];
-                self.conn.read_exact(&mut packet).await.unwrap();
-                self.near.from_server(Bytes::from(packet));
+                self.step().await;
             }
         }
 
@@ -1526,10 +1570,12 @@ mod tests {
     #[tokio::test]
     async fn a_transcript_past_the_fetch_limit_is_appended_to_behind_with_only_its_end_kept() {
         let (base, root, mut server) = sessions("tail");
-        for (name, size) in [("at.jsonl", FETCH_MAX), ("past.jsonl", FETCH_MAX + 1)] {
+        for (name, size) in [("at.jsonl", FETCH_MAX), ("past.jsonl", FETCH_MAX + 1), ("grew.jsonl", FETCH_MAX), ("through.jsonl", FETCH_MAX + 1)] {
             std::fs::File::create(root.join(name)).unwrap().set_len(size).unwrap();
         }
+        let grew = FETCH_MAX + 5;
         let warm = warm_of(&mut server);
+        std::fs::File::options().write(true).open(root.join("grew.jsonl")).unwrap().set_len(grew).unwrap();
         let mut rig = Rig::new(warm, true, server);
         rig.settle().await;
         let line = b"{\"n\":1}\n";
@@ -1561,22 +1607,45 @@ mod tests {
         rig.ask(|id| Packet::Close(Close { id, handle: r }));
         assert_eq!(code(rig.answer()), StatusCode::Ok);
         rig.settle().await;
-        rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: OpenFlags::READ.union(OpenFlags::WRITE), attrs: FileAttributes::empty() }));
-        let w = handle(rig.answer());
-        rig.ask(|id| Packet::Write(Write { id, handle: w.clone(), offset: 0, data: b"{".to_vec() }));
-        rig.settle().await;
-        assert_eq!(code(rig.answer()), StatusCode::Ok, "a write before the kept end is the laptop's to answer");
-        rig.ask(|id| Packet::Close(Close { id, handle: w }));
+
+        let g = opened(&mut rig, "/grew.jsonl", APPEND).await;
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: g.clone(), offset: grew - (1 << 20), len: 1 }));
+        assert_eq!(sent, 0, "the last megabyte of the size the laptop has now is kept");
+        rig.answers();
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: g, offset: grew - (1 << 20) - 1, len: 1 }));
+        assert_eq!(sent, 1, "and nothing before it");
         rig.settle().await;
         rig.answers();
-        assert_eq!(std::fs::read(root.join("past.jsonl")).unwrap()[0], b'{');
+        opened(&mut rig, "/through.jsonl", OpenFlags::READ.union(OpenFlags::WRITE)).await;
+        assert!(!rig.near.kept.contains_key("/through.jsonl"), "past the limit and not opened to append: written through");
 
-        let mut laptop = std::fs::File::open(root.join("past.jsonl")).unwrap();
-        assert_eq!(laptop.metadata().unwrap().len(), FETCH_MAX + 1 + line.len() as u64);
-        let mut end = [0u8; 8];
-        laptop.seek(SeekFrom::End(-8)).unwrap();
-        std::io::Read::read_exact(&mut laptop, &mut end).unwrap();
-        assert_eq!(&end, line);
+        let size = FETCH_MAX + 1 + line.len() as u64;
+        let kept_from = (FETCH_MAX + 1 - KEPT_TAIL) as usize;
+        rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: OpenFlags::READ.union(OpenFlags::WRITE), attrs: FileAttributes::empty() }));
+        let w = handle(rig.answer());
+        for (offset, data) in [(0, &b"{"[..]), (1, b"}"), (kept_from as u64 - 1, b"XY")] {
+            rig.ask(|id| Packet::Write(Write { id, handle: w.clone(), offset, data: data.to_vec() }));
+            assert_eq!(code(rig.answer()), StatusCode::Ok);
+        }
+        rig.ask(|id| Packet::Close(Close { id, handle: w }));
+        assert_eq!(code(rig.answer()), StatusCode::Ok);
+        rig.settle().await;
+        let laptop = std::fs::read(root.join("past.jsonl")).unwrap();
+        assert_eq!((laptop[0], &laptop[kept_from - 1..kept_from + 1], laptop.len() as u64), (b'{', &b"XY"[..], size + 1), "writes before the kept end land as the laptop writes them");
+        rig.ask(|id| Packet::Lstat(Lstat { id, path: "/past.jsonl".into() }));
+        assert!(matches!(rig.answer(), Packet::Attrs(a) if a.attrs.size == Some(size + 1)), "claude is told the size the laptop has");
+        rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        let r = handle(rig.answer());
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: r, offset: kept_from as u64, len: 2 << 20 }));
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == laptop[kept_from..]), "and reads the end as the laptop has it");
+        assert_eq!(sent, 0);
+
+        std::fs::remove_file(root.join("past.jsonl")).unwrap();
+        rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        let gone = handle(rig.answer());
+        rig.settle().await;
+        rig.ask(|id| Packet::Read(Read { id, handle: gone, offset: size, len: 1 }));
+        assert!(matches!(rig.answer(), Packet::Status(_)), "an open the laptop refused reads nothing from the copy");
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1643,19 +1712,233 @@ mod tests {
         rig.ask(|id| Packet::Open(Open { id, filename: "/old.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
         rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: WHOLE_READ - PAGE, len: 1 }));
         rig.ask(|id| Packet::Write(Write { id, handle: own.clone(), offset: 0, data: b"{\"n\":1}\n".to_vec() }));
-        while !matches!(rig.near.fetch, Some(Fetch { wanted: Wanted::Read(_), .. })) {
-            while let Ok(bytes) = rig.server.try_recv() {
-                rig.conn.write_all(&bytes).await.unwrap();
-            }
-            let len = rig.conn.read_u32().await.unwrap();
-            let mut packet = vec![0u8; len as usize];
-            rig.conn.read_exact(&mut packet).await.unwrap();
-            rig.near.from_server(Bytes::from(packet));
+        while !matches!(rig.near.fetch, Some(Fetch { wanted: Wanted::Read { .. }, .. })) {
+            rig.step().await;
         }
         rig.ask(|id| Packet::Write(Write { id, handle: own.clone(), offset: 8, data: b"{\"n\":2}\n".to_vec() }));
         rig.ask(|id| Packet::Close(Close { id, handle: own }));
         rig.settle().await;
         assert_eq!(std::fs::read_to_string(root.join("own.jsonl")).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    fn numbered(lines: usize) -> String {
+        (0..lines).map(|i| format!("{{\"n\":{i}}}\n")).collect()
+    }
+
+    async fn opened(rig: &mut Rig, path: &str, pflags: OpenFlags) -> String {
+        rig.ask(|id| Packet::Open(Open { id, filename: path.into(), pflags, attrs: FileAttributes::empty() }));
+        rig.settle().await;
+        handle(rig.answer())
+    }
+
+    async fn read_from_its_start(rig: &mut Rig, path: &str) -> String {
+        let h = opened(rig, path, OpenFlags::READ).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: 0, len: WHOLE_READ as u32 }));
+        rig.settle().await;
+        rig.answers();
+        h
+    }
+
+    #[tokio::test]
+    async fn a_fetch_keeps_a_few_reads_on_the_way_and_holds_only_its_own_reader() {
+        let (base, root, mut server) = sessions("window");
+        let content = numbered(300_000);
+        std::fs::write(root.join("big.jsonl"), &content).unwrap();
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let h = opened(&mut rig, "/big.jsonl", OpenFlags::READ).await;
+        let other = opened(&mut rig, "/old.jsonl", OpenFlags::READ).await;
+
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: 0, len: WHOLE_READ as u32 }));
+        assert_eq!(sent, 5, "its size and the first four reads are asked for");
+        let (_, sent) = rig.ask(|id| Packet::Fstat(Fstat { id, handle: h.clone() }));
+        assert_eq!(sent, 0, "the reader's own requests wait");
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: other, offset: 0, len: 64 }));
+        assert_eq!(sent, 1, "another file's read goes on");
+        assert!(rig.answers().is_empty());
+        rig.step().await;
+        assert_eq!(rig.server.len(), 0, "the size's answer asks for nothing more");
+        rig.step().await;
+        assert_eq!(rig.server.len(), 1, "each read answered asks for one more");
+        rig.settle().await;
+        let answers = rig.answers();
+        assert!(
+            matches!(&answers[..], [Packet::Data(o), Packet::Data(d), Packet::Attrs(a)] if o.data == b"{\"a\":1}\n" && d.data == content.as_bytes()[..WHOLE_READ as usize] && a.attrs.size == Some(content.len() as u64)),
+            "the other read, then the reader's read and size from what was fetched"
+        );
+        let (_, sent) = rig.ask(|id| Packet::Close(Close { id, handle: h }));
+        assert_eq!(sent, 1, "the laptop's handle is closed");
+        rig.settle().await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn what_is_kept_for_a_while_is_dropped_at_ten_seconds() {
+        let kept = Fresh::new(());
+        assert!(kept.as_of(kept.at + TTL - Duration::from_millis(1)).is_some());
+        assert!(kept.as_of(kept.at + TTL).is_none());
+    }
+
+    #[tokio::test]
+    async fn what_a_read_fetched_answers_later_opens_while_it_is_kept() {
+        let (base, root, mut server) = sessions("fresh");
+        std::fs::write(root.join("big.jsonl"), numbered(300_000)).unwrap();
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        read_from_its_start(&mut rig, "/big.jsonl").await;
+
+        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/big.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        assert_eq!(sent, 0, "opened from what was fetched");
+        rig.near.whole.as_mut().unwrap().at -= TTL;
+        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/big.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        assert_eq!(sent, 1, "past its time the laptop is asked again");
+        rig.settle().await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_a_read_fetched_becomes_the_copy_only_while_the_laptop_has_the_same_file() {
+        for (name, touched, changed) in [("same", false, false), ("touched", true, false), ("changed", false, true), ("changed-touched", true, true)] {
+            let (base, root, mut server) = sessions(name);
+            let path = root.join("big.jsonl");
+            std::fs::write(&path, numbered(300_000)).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(100)).unwrap();
+            let warm = warm_of(&mut server);
+            let mut rig = Rig::new(warm, true, server);
+            rig.settle().await;
+            let r = read_from_its_start(&mut rig, "/big.jsonl").await;
+            rig.ask(|id| Packet::Close(Close { id, handle: r }));
+            rig.settle().await;
+            rig.answers();
+            if changed {
+                std::io::Write::write_all(&mut std::fs::File::options().write(true).open(&path).unwrap(), b"[").unwrap();
+            }
+            if touched {
+                let now = unix_now();
+                rig.ask(|id| Packet::SetStat(SetStat { id, path: "/big.jsonl".into(), attrs: FileAttributes { atime: Some(now), mtime: Some(now), ..FileAttributes::empty() } }));
+                rig.settle().await;
+                assert_eq!(code(rig.answer()), StatusCode::Ok);
+            }
+
+            let before = rig.reads;
+            opened(&mut rig, "/big.jsonl", APPEND).await;
+            let fetched = rig.reads - before;
+            let r = opened(&mut rig, "/big.jsonl", OpenFlags::READ).await;
+            let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: r, offset: 0, len: 1 }));
+            rig.settle().await;
+            assert!(matches!(rig.answer(), Packet::Data(d) if d.data == if changed { b"[" } else { b"{" }), "{name}: claude reads the laptop's file");
+            if !changed {
+                assert_eq!((fetched, sent), (0, 0), "{name}: what was fetched is the copy, with nothing read again");
+            }
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_during_a_fetch_costs_the_reader_nothing_and_later_opens_only_if_it_is_to_that_transcript() {
+        let (base, root, mut server) = sessions("during");
+        let content = numbered(300_000);
+        for name in ["a.jsonl", "b.jsonl"] {
+            std::fs::write(root.join(name), &content).unwrap();
+        }
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        for (path, elsewhere) in [("/a.jsonl", true), ("/b.jsonl", false)] {
+            let h = opened(&mut rig, path, OpenFlags::READ).await;
+            rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: 0, len: WHOLE_READ as u32 }));
+            if elsewhere {
+                rig.ask(|id| Packet::MkDir(MkDir { id, path: "/elsewhere".into(), attrs: FileAttributes::empty() }));
+            } else {
+                rig.ask(|id| Packet::SetStat(SetStat { id, path: path.into(), attrs: FileAttributes { permissions: Some(0o600), ..FileAttributes::empty() } }));
+            }
+            rig.settle().await;
+            assert!(rig.answers().iter().any(|a| matches!(a, Packet::Data(d) if d.data == content.as_bytes()[..WHOLE_READ as usize])), "{path}: the read is answered");
+            let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: WHOLE_READ, len: 8 }));
+            assert_eq!(sent, 0, "{path}: the reader is answered from what was fetched");
+            rig.answers();
+            let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: path.into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+            assert_eq!(sent, usize::from(!elsewhere), "{path}: a later open");
+            rig.settle().await;
+            rig.answers();
+        }
+        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/a.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        assert_eq!(sent, 1, "what one fetch left is dropped when the next starts");
+        rig.settle().await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_transcript_is_fetched_at_a_time_and_an_open_that_fetches_or_the_end_of_the_mount_stops_it() {
+        let (base, root, mut server) = sessions("one");
+        let content = numbered(300_000);
+        for name in ["a.jsonl", "b.jsonl"] {
+            std::fs::write(root.join(name), &content).unwrap();
+        }
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let head = &content.as_bytes()[..WHOLE_READ as usize];
+
+        let a = opened(&mut rig, "/a.jsonl", OpenFlags::READ).await;
+        let b = opened(&mut rig, "/b.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: a, offset: 0, len: WHOLE_READ as u32 }));
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: b.clone(), offset: 0, len: WHOLE_READ as u32 }));
+        assert_eq!(sent, 1, "a second reader is read from the laptop meanwhile");
+        rig.settle().await;
+        rig.answers();
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: b, offset: WHOLE_READ, len: 8 }));
+        assert_eq!(sent, 1, "and goes on that way");
+        rig.settle().await;
+        rig.answers();
+
+        let b = opened(&mut rig, "/b.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: b, offset: 0, len: WHOLE_READ as u32 }));
+        rig.ask(|id| Packet::Open(Open { id, filename: "/old.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
+        rig.settle().await;
+        let answers = rig.answers();
+        assert!(matches!(&answers[..], [Packet::Data(d), Packet::Handle(_)] if d.data == head), "the held read is answered by the laptop, then the open");
+
+        let b = opened(&mut rig, "/b.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: b.clone(), offset: 0, len: WHOLE_READ as u32 }));
+        rig.ask(|id| Packet::Close(Close { id, handle: b }));
+        rig.settle().await;
+        let answers = rig.answers();
+        assert!(matches!(&answers[..], [Packet::Data(d), Packet::Status(s)] if d.data == head && s.status_code == StatusCode::Ok), "a reader that closes has its read answered by the laptop first");
+
+        let b = opened(&mut rig, "/b.jsonl", OpenFlags::READ).await;
+        let before = rig.reads;
+        rig.ask(|id| Packet::Read(Read { id, handle: b, offset: 0, len: WHOLE_READ as u32 }));
+        rig.near.client_left();
+        rig.settle().await;
+        assert_eq!(rig.reads - before, 4, "nothing more is asked for once sshfs is gone");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeps_the_file_it_opened_when_the_laptop_replaces_it() {
+        let (base, root, mut server) = sessions("replaced");
+        let content = numbered(300_000);
+        std::fs::write(root.join("big.jsonl"), &content).unwrap();
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let part = |at: u64, len: u64| content.as_bytes()[at as usize..(at + len) as usize].to_vec();
+
+        let h = opened(&mut rig, "/big.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: 0, len: (WHOLE_READ - PAGE) as u32 }));
+        rig.settle().await;
+        rig.answers();
+        std::fs::write(root.join("new"), content.replace('n', "m")).unwrap();
+        std::fs::rename(root.join("new"), root.join("big.jsonl")).unwrap();
+        rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: WHOLE_READ - PAGE, len: PAGE as u32 }));
+        rig.settle().await;
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == part(WHOLE_READ - PAGE, PAGE)));
+        rig.ask(|id| Packet::Read(Read { id, handle: h, offset: WHOLE_READ * 2, len: 16 }));
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == part(WHOLE_READ * 2, 16)), "the rest comes from the file it opened");
         std::fs::remove_dir_all(base).unwrap();
     }
 }

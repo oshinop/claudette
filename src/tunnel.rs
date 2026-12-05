@@ -385,7 +385,7 @@ impl Connection {
             match handshake(config, run, first, link, &mut child, &mut reader).await {
                 Ok(Handshake::Ready) => return Ok(Connection { child, reader }),
                 Ok(Handshake::Missing(remote)) => {
-                    link.detach().await;
+                    link.detach();
                     let _ = child.wait().await;
                     let build = builds.iter().find(|b| b.platform == remote).with_context(|| {
                         format!("no claudette build for {} ({remote}): put the release's claudette-{remote} next to this claudette", config.host)
@@ -397,7 +397,7 @@ impl Connection {
                     uploaded = true;
                 }
                 Err(e) => {
-                    link.detach().await;
+                    link.detach();
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     if let Some(errors) = errors {
@@ -415,7 +415,7 @@ async fn handshake(config: &Config, run: &str, first: bool, link: &Link, child: 
     if first {
         let mut stdin = child.stdin.take().expect("piped");
         if stdin.write_all(&hello()).await.is_ok() && stdin.flush().await.is_ok() {
-            let _ = link.attach(Box::new(stdin), 0).await;
+            link.attach(Box::new(stdin), 0);
         }
     }
     let mut line = String::new();
@@ -451,7 +451,7 @@ async fn handshake(config: &Config, run: &str, first: bool, link: &Link, child: 
         if hello.get("fresh").and_then(Value::as_bool) == Some(true) {
             bail!("the session on {} was lost", config.host);
         }
-        link.attach(Box::new(stdin), hello.get("received").and_then(Value::as_u64).unwrap_or(0)).await?;
+        link.attach(Box::new(stdin), hello.get("received").and_then(Value::as_u64).unwrap_or(0));
     }
     Ok(Handshake::Ready)
 }
@@ -502,7 +502,7 @@ async fn supervise(mut s: Supervisor) {
                 })
                 .await
         };
-        s.link.detach().await;
+        s.link.detach();
         let _ = connection.child.start_kill();
         if s.done.load(Ordering::SeqCst) || s.exit.borrow().is_some() {
             return;

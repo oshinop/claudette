@@ -1,13 +1,16 @@
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytes::Bytes;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 
 pub const PROTOCOL: u32 = 1;
 const MAX_FRAME: usize = 16 << 20;
 const MAX_UNACKED: usize = 64 << 20;
-pub const STALLED_WRITE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub const STDIO: u32 = 0;
 pub const STDERR: u32 = 1;
@@ -155,31 +158,37 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Resul
 
 type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
-async fn write_out(writer: &mut Writer, bytes: &[u8]) -> std::io::Result<()> {
-    let stalled = || std::io::Error::new(std::io::ErrorKind::TimedOut, "the other machine stopped taking frames");
-    let mut sent = 0;
-    while sent < bytes.len() {
-        match tokio::time::timeout(STALLED_WRITE, writer.write(&bytes[sent..])).await {
-            Ok(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(Ok(n)) => sent += n,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(stalled()),
+struct Conn {
+    frames: mpsc::UnboundedSender<Bytes>,
+    _writer: AbortOnDropHandle<()>,
+}
+
+async fn write_frames(mut writer: Writer, mut frames: mpsc::UnboundedReceiver<Bytes>) {
+    while let Some(bytes) = frames.recv().await {
+        if writer.write_all(&bytes).await.is_err() || (frames.is_empty() && writer.flush().await.is_err()) {
+            return;
         }
     }
-    tokio::time::timeout(STALLED_WRITE, writer.flush()).await.map_err(|_| stalled())?
 }
 
 struct Out {
-    writer: Option<Writer>,
+    conn: Option<Conn>,
     next: u64,
-    unacked: VecDeque<(u64, Vec<u8>)>,
+    unacked: VecDeque<(u64, Bytes)>,
     bytes: usize,
 }
 
+impl Out {
+    fn write(&self, bytes: Bytes) {
+        if let Some(conn) = &self.conn {
+            let _ = conn.frames.send(bytes);
+        }
+    }
+}
+
 pub struct Link {
-    out: tokio::sync::Mutex<Out>,
+    out: Mutex<Out>,
     room: tokio::sync::watch::Sender<u64>,
-    lost: tokio::sync::Notify,
     received: AtomicU64,
     acked: AtomicU64,
 }
@@ -187,9 +196,8 @@ pub struct Link {
 impl Default for Link {
     fn default() -> Self {
         Link {
-            out: tokio::sync::Mutex::new(Out { writer: None, next: 1, unacked: VecDeque::new(), bytes: 0 }),
+            out: Mutex::new(Out { conn: None, next: 1, unacked: VecDeque::new(), bytes: 0 }),
             room: tokio::sync::watch::channel(0).0,
-            lost: tokio::sync::Notify::new(),
             received: AtomicU64::new(0),
             acked: AtomicU64::new(0),
         }
@@ -200,41 +208,30 @@ impl Link {
     pub async fn send(&self, frame: &Frame) {
         let mut room = self.room.subscribe();
         loop {
-            let mut out = self.out.lock().await;
-            if out.bytes > MAX_UNACKED {
-                drop(out);
-                if room.changed().await.is_err() {
+            {
+                let mut out = self.out.lock().unwrap();
+                if out.bytes <= MAX_UNACKED {
+                    let seq = out.next;
+                    out.next += 1;
+                    let bytes = Bytes::from(frame.encode(seq));
+                    out.bytes += bytes.len();
+                    out.write(bytes.clone());
+                    out.unacked.push_back((seq, bytes));
                     return;
                 }
-                continue;
             }
-            let seq = out.next;
-            out.next += 1;
-            let bytes = frame.encode(seq);
-            out.bytes += bytes.len();
-            if let Some(writer) = out.writer.as_mut()
-                && write_out(writer, &bytes).await.is_err()
-            {
-                out.writer = None;
-                self.lost.notify_waiters();
+            if room.changed().await.is_err() {
+                return;
             }
-            out.unacked.push_back((seq, bytes));
-            return;
         }
     }
 
-    pub async fn send_now(&self, frame: &Frame) {
-        let mut out = self.out.lock().await;
-        if let Some(writer) = out.writer.as_mut()
-            && write_out(writer, &frame.encode(0)).await.is_err()
-        {
-            out.writer = None;
-            self.lost.notify_waiters();
-        }
+    pub fn send_now(&self, frame: &Frame) {
+        self.out.lock().unwrap().write(Bytes::from(frame.encode(0)));
     }
 
-    pub async fn acknowledged(&self, upto: u64) {
-        let mut out = self.out.lock().await;
+    pub fn acknowledged(&self, upto: u64) {
+        let mut out = self.out.lock().unwrap();
         while out.unacked.front().is_some_and(|(seq, _)| *seq <= upto) {
             let (_, bytes) = out.unacked.pop_front().expect("checked");
             out.bytes -= bytes.len();
@@ -243,19 +240,18 @@ impl Link {
         self.room.send_replace(upto);
     }
 
-    pub async fn attach(&self, mut writer: Writer, peer_received: u64) -> std::io::Result<()> {
-        self.acknowledged(peer_received).await;
-        let mut out = self.out.lock().await;
+    pub fn attach(&self, writer: Writer, peer_received: u64) {
+        self.acknowledged(peer_received);
+        let (frames, queue) = mpsc::unbounded_channel();
+        let mut out = self.out.lock().unwrap();
         for (_, bytes) in &out.unacked {
-            write_out(&mut writer, bytes).await?;
+            let _ = frames.send(bytes.clone());
         }
-        write_out(&mut writer, &[]).await?;
-        out.writer = Some(writer);
-        Ok(())
+        out.conn = Some(Conn { frames, _writer: AbortOnDropHandle::new(tokio::spawn(write_frames(writer, queue))) });
     }
 
-    pub async fn detach(&self) {
-        self.out.lock().await.writer = None;
+    pub fn detach(&self) {
+        self.out.lock().unwrap().conn = None;
     }
 
     pub fn received(&self) -> u64 {
@@ -274,10 +270,10 @@ impl Link {
         Ok(true)
     }
 
-    pub async fn ack(&self) {
+    pub fn ack(&self) {
         let received = self.received();
         if received > self.acked.swap(received, Ordering::SeqCst) {
-            self.send_now(&Frame::Ack(received)).await;
+            self.send_now(&Frame::Ack(received));
         }
     }
 
@@ -295,7 +291,7 @@ impl Link {
                     Err(e) => return Err::<(), std::io::Error>(e),
                 };
                 match frame {
-                    Frame::Ack(upto) => self.acknowledged(upto).await,
+                    Frame::Ack(upto) => self.acknowledged(upto),
                     Frame::Hello(_) => {}
                     frame if seq != 0 => {
                         if self.accept(seq)? {
@@ -303,7 +299,7 @@ impl Link {
                             since += 1;
                             if since >= 64 {
                                 since = 0;
-                                self.ack().await;
+                                self.ack();
                             }
                         }
                     }
@@ -315,13 +311,12 @@ impl Link {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
             loop {
                 tick.tick().await;
-                self.ack().await;
+                self.ack();
             }
         };
         tokio::select! {
             result = reading => result,
             () = ticking => Ok(()),
-            () = self.lost.notified() => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the connection stopped taking frames")),
         }
     }
 }
@@ -367,7 +362,7 @@ mod tests {
             link.send(&Frame::Data(0, vec![n as u8])).await;
         }
         let (mut a, b) = tokio::io::duplex(1 << 16);
-        link.attach(Box::new(b), 1).await.unwrap();
+        link.attach(Box::new(b), 1);
         link.send(&Frame::Data(0, vec![3])).await;
         let mut got = vec![];
         for _ in 0..3 {
@@ -377,28 +372,27 @@ mod tests {
         assert_eq!(got, [(2, Frame::Data(0, vec![1])), (3, Frame::Data(0, vec![2])), (4, Frame::Data(0, vec![3]))]);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_connection_that_stops_taking_frames_is_dropped_at_the_stall_limit_and_its_frames_go_again_on_the_next() {
-        let link = std::sync::Arc::new(Link::default());
-        let (_stuck, writer) = tokio::io::duplex(64);
-        link.attach(Box::new(writer), 0).await.unwrap();
-        let (_peer, reader) = tokio::io::duplex(64);
-        let receiving = tokio::spawn({
-            let link = link.clone();
-            async move { link.receive(reader, |_| async {}).await }
-        });
-        let sending = tokio::spawn({
-            let link = link.clone();
-            async move { link.send(&Frame::Data(2, vec![7; 1024])).await }
-        });
-        tokio::time::sleep(STALLED_WRITE - std::time::Duration::from_millis(1)).await;
-        assert!(!sending.is_finished() && !receiving.is_finished());
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        sending.await.unwrap();
-        assert_eq!(receiving.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
-        let (mut next, writer) = tokio::io::duplex(1 << 16);
-        link.attach(Box::new(writer), 0).await.unwrap();
-        assert_eq!(read_frame(&mut next).await.unwrap(), (1, Frame::Data(2, vec![7; 1024])));
+    #[tokio::test]
+    async fn a_reconnect_goes_through_while_the_old_connection_is_stuck_and_every_unacknowledged_frame_arrives_once_in_order() {
+        let link = Link::default();
+        let (mut stuck, old) = tokio::io::duplex(64);
+        link.attach(Box::new(old), 0);
+        for n in 0..3u8 {
+            link.send(&Frame::Data(0, vec![n; 1024])).await;
+        }
+        tokio::task::yield_now().await;
+        let (mut next, new) = tokio::io::duplex(1 << 16);
+        link.attach(Box::new(new), 1);
+        link.send(&Frame::Data(0, vec![3; 1024])).await;
+        let mut abandoned = vec![];
+        stuck.read_to_end(&mut abandoned).await.unwrap();
+        assert!(abandoned.len() <= 64);
+        link.send(&Frame::Data(0, vec![4; 1024])).await;
+        let mut got = vec![];
+        for _ in 0..4 {
+            got.push(read_frame(&mut next).await.unwrap());
+        }
+        assert_eq!(got, (2..=5u8).map(|n| (u64::from(n), Frame::Data(0, vec![n - 1; 1024]))).collect::<Vec<_>>());
     }
 
     #[test]

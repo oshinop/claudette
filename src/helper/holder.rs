@@ -141,7 +141,7 @@ pub async fn hold(run: &str) -> i32 {
                 let Ok((conn, _)) = accepted else { continue };
                 if let Some(old) = current.take() {
                     old.abort();
-                    holder.link.detach().await;
+                    holder.link.detach();
                 }
                 let generation = holder.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 holder.connected.store(true, Ordering::SeqCst);
@@ -184,16 +184,14 @@ impl Holder {
             return self.disconnected(generation);
         }
         let peer_received = peer.get("received").and_then(|r| r.as_u64()).unwrap_or(0);
-        if self.link.attach(Box::new(write), peer_received).await.is_err() {
-            return self.disconnected(generation);
-        }
+        self.link.attach(Box::new(write), peer_received);
         let this = self.clone();
         let result = self.link.receive(read, move |frame| {
             let this = this.clone();
             async move { this.handle(frame).await }
         });
         let _ = result.await;
-        self.link.detach().await;
+        self.link.detach();
         self.disconnected(generation);
     }
 

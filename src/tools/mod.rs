@@ -186,16 +186,17 @@ impl Workspace {
         let relative = parent.strip_prefix(root).ok()?;
         let mut dir = root.to_path_buf();
         let mut text = String::new();
-        let mut state = self.state.lock().unwrap();
         for component in relative.components() {
             dir.push(component);
             for name in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
                 let memory = dir.join(name);
-                if state.memory_files.contains(&memory) || self.rules.decide("Read", &memory) == Some(Behavior::Deny) {
+                if self.state.lock().unwrap().memory_files.contains(&memory) || self.rules.decide("Read", &memory) == Some(Behavior::Deny) {
                     continue;
                 }
                 let Ok(contents) = std::fs::read_to_string(&memory) else { continue };
-                state.memory_files.insert(memory.clone());
+                if !self.state.lock().unwrap().memory_files.insert(memory.clone()) {
+                    continue;
+                }
                 text.push_str(&format!("\n\n<system-reminder>\nContents of {}:\n\n{contents}\n</system-reminder>", memory.display()));
             }
         }
@@ -241,22 +242,38 @@ pub fn definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-pub async fn run(name: &str, input: &Object, ws: &Workspace, cancel: &tokio_util::sync::CancellationToken) -> ToolResult {
-    if let Some(path) = ws.target(name, input)
-        && ws.rules.decide(name, &path) == Some(Behavior::Deny)
-    {
-        return ToolResult::fail(denied_message(name, &path));
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+pub async fn run(name: &str, input: Object, ws: &Arc<Workspace>, cancel: &tokio_util::sync::CancellationToken) -> ToolResult {
+    if let Some(path) = ws.target(name, &input) {
+        let (tool, rules) = (name.to_owned(), ws.rules.clone());
+        let (path, behavior) = off_thread(move || {
+            let behavior = rules.decide(&tool, &path);
+            (path, behavior)
+        })
+        .await;
+        if behavior == Some(Behavior::Deny) {
+            return ToolResult::fail(denied_message(name, &path));
+        }
     }
     let outcome = match name {
-        "Bash" => bash::run(input, ws, cancel).await,
-        "Glob" => glob::run(input, ws, cancel).await,
-        "Grep" => grep::run(input, ws, cancel).await,
-        "Read" => read::run(input, ws),
-        "Edit" => edit::run(input, ws),
-        "Write" => write::run(input, ws),
-        "NotebookEdit" => notebook::run(input, ws),
-        "ListAgents" => agents::list(input).await,
-        "SendMessage" => agents::send(input).await,
+        "Bash" => bash::run(&input, ws, cancel).await,
+        "Glob" => glob::run(&input, ws, cancel).await,
+        "Grep" => grep::run(&input, ws, cancel).await,
+        "Read" | "Edit" | "Write" | "NotebookEdit" => {
+            let (name, ws) = (name.to_owned(), ws.clone());
+            off_thread(move || match name.as_str() {
+                "Read" => read::run(&input, &ws),
+                "Edit" => edit::run(&input, &ws),
+                "Write" => write::run(&input, &ws),
+                _ => notebook::run(&input, &ws),
+            })
+            .await
+        }
+        "ListAgents" => agents::list(&input).await,
+        "SendMessage" => agents::send(&input).await,
         other => return ToolResult::fail(format!("No such tool: {other}")),
     };
     outcome.unwrap_or_else(|InputError(message)| ToolResult::fail(format!("InputValidationError: {message}")))
@@ -270,7 +287,7 @@ pub fn denied_message(tool: &str, path: &Path) -> String {
 pub(crate) mod test_support {
     use super::*;
 
-    pub fn workspace(files: &[(&str, &str)]) -> (PathBuf, Workspace) {
+    pub fn workspace(files: &[(&str, &str)]) -> (PathBuf, Arc<Workspace>) {
         let dir = std::env::temp_dir().join(format!("ct-tools-{}-{}", std::process::id(), unique()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
@@ -279,7 +296,7 @@ pub(crate) mod test_support {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
-        (dir.clone(), Workspace::new(dir, vec![], PathRules::default()))
+        (dir.clone(), Arc::new(Workspace::new(dir, vec![], PathRules::default())))
     }
 
     fn unique() -> u128 {
@@ -287,8 +304,8 @@ pub(crate) mod test_support {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() + COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u128
     }
 
-    pub async fn call(ws: &Workspace, name: &str, input: Value) -> ToolResult {
-        run(name, input.as_object().unwrap(), ws, &tokio_util::sync::CancellationToken::new()).await
+    pub async fn call(ws: &Arc<Workspace>, name: &str, input: Value) -> ToolResult {
+        run(name, input.as_object().unwrap().clone(), ws, &tokio_util::sync::CancellationToken::new()).await
     }
 
     pub fn text(result: &ToolResult) -> String {

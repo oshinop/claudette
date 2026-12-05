@@ -240,22 +240,27 @@ pub async fn run(input: &Object, ws: &Workspace, cancel: &CancellationToken) -> 
         Err(message) => return Ok(ToolResult::fail(message)),
     };
     let target = ws.resolve(opt_str(input, "path")?.unwrap_or("."));
-    if !target.exists() {
-        return Ok(ToolResult::fail(format!("Path does not exist: {}", target.display())));
-    }
     let skip = opt_num(input, "offset")?.map_or(0, |n| n.max(0.0) as usize);
     let head = opt_num(input, "head_limit")?.map_or(DEFAULT_HEAD_LIMIT, |n| n.max(0.0) as usize);
     let mode = opts.mode;
     let cancel = cancel.clone();
     let rules = Arc::clone(&ws.rules);
-    let found = tokio::task::spawn_blocking(move || search(&target, &opts, &rules, &cancel)).await.map_err(|e| InputError(e.to_string()))?;
-    let mut entries = match found {
+    let found = tokio::task::spawn_blocking(move || {
+        if !target.exists() {
+            return Err(format!("Path does not exist: {}", target.display()));
+        }
+        let mut entries = search(&target, &opts, &rules, &cancel)?;
+        if opts.mode == Mode::FilesWithMatches {
+            entries.sort_by_cached_key(|p| std::cmp::Reverse(modified(p)));
+        }
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| InputError(e.to_string()))?;
+    let entries = match found {
         Ok(entries) => entries,
         Err(message) => return Ok(ToolResult::fail(message)),
     };
-    if mode == Mode::FilesWithMatches {
-        entries.sort_by_cached_key(|p| std::cmp::Reverse(modified(p)));
-    }
     let total = entries.len();
     let shown: Vec<String> = entries.into_iter().skip(skip).take(if head > 0 { head } else { usize::MAX }).collect();
     let more = if total > skip + shown.len() { format!("\n(Showing {} of {total}; use offset and head_limit for more.)", shown.len()) } else { String::new() };

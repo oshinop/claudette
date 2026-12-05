@@ -67,6 +67,6 @@ impl LocalTools {
             Ok(Value::Object(input)) => input,
             _ => Object::new(),
         };
-        tools::run(name, &input, &self.ws, cancel).await
+        tools::run(name, input, &self.ws, cancel).await
     }
 }

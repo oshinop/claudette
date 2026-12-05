@@ -79,14 +79,21 @@ pub async fn run(input: &Object, ws: &Workspace, cancel: &CancellationToken) -> 
         Some((base, rest)) => (base, rest),
         None => (ws.resolve(opt_str(input, "path")?.unwrap_or(".")), pattern.to_owned()),
     };
-    if !dir.is_dir() {
-        return Ok(ToolResult::fail(format!("Directory does not exist: {}", dir.display())));
-    }
-    let cancel = cancel.clone();
-    let mut found = tokio::task::spawn_blocking(move || search(&dir, &pattern, &cancel))
-        .await
-        .map_err(|e| InputError(e.to_string()))??;
-    found.retain(|(path, _)| !ws.rules.read_denied(path));
+    let (cancel, rules) = (cancel.clone(), ws.rules.clone());
+    let found = tokio::task::spawn_blocking(move || {
+        if !dir.is_dir() {
+            return Ok(Err(format!("Directory does not exist: {}", dir.display())));
+        }
+        let mut found = search(&dir, &pattern, &cancel)?;
+        found.retain(|(path, _)| !rules.read_denied(path));
+        Ok(Ok(found))
+    })
+    .await
+    .map_err(|e| InputError(e.to_string()))??;
+    let mut found = match found {
+        Ok(found) => found,
+        Err(message) => return Ok(ToolResult::fail(message)),
+    };
     if found.is_empty() {
         return Ok(ToolResult::ok("No files found"));
     }

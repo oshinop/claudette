@@ -752,7 +752,6 @@ mod tests {
         use crate::tools::test_support::{call, text, workspace};
         use std::sync::Arc;
         let (dir, ws) = workspace(&[("sub/.envrc", "a")]);
-        let ws = Arc::new(ws);
         let cb = Arc::new(Callbacks::new(&dir));
         let hook = |command: &str| json!([{ "hooks": [{ "type": "command", "command": command }] }]);
         let mut file_changed = hook(r#"cat > "$CLAUDE_PROJECT_DIR/changed.json""#);

@@ -135,4 +135,31 @@ mod tests {
         let second = call(&ws, "Read", json!({ "file_path": dir.join("sub/file.txt") })).await;
         assert!(!text(&second).contains("subtree instructions"));
     }
+
+    #[tokio::test]
+    async fn a_read_waiting_on_a_named_pipe_holds_only_its_own_call() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, ws) = workspace(&[("f.txt", "other\n")]);
+        let pipe = dir.join("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let stalled = std::sync::Arc::new(AtomicBool::new(false));
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn({
+            let (pipe, stalled) = (pipe.clone(), stalled.clone());
+            move || {
+                stalled.store(stuck.recv_timeout(std::time::Duration::from_secs(5)).is_err(), Ordering::SeqCst);
+                std::fs::write(pipe, "late\n").unwrap();
+            }
+        });
+        let waiting = tokio::spawn({
+            let ws = ws.clone();
+            async move { call(&ws, "Read", json!({ "file_path": pipe })).await }
+        });
+        tokio::task::yield_now().await;
+        let other = call(&ws, "Read", json!({ "file_path": dir.join("f.txt") })).await;
+        assert_eq!((text(&other).as_str(), stalled.load(Ordering::SeqCst)), ("     1\tother", false));
+        release.send(()).unwrap();
+        assert_eq!(text(&waiting.await.unwrap()), "     1\tlate");
+        writer.join().unwrap();
+    }
 }

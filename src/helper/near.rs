@@ -280,6 +280,7 @@ struct Fetch {
     done: bool,
     epoch: u64,
     wanted: Wanted,
+    held: VecDeque<Bytes>,
 }
 
 enum Wanted {
@@ -330,7 +331,6 @@ struct Near {
     client_waits: bool,
     fetch: Option<Fetch>,
     whole: Option<Fresh<Whole>>,
-    deferred: VecDeque<Bytes>,
     warning: Option<String>,
     to_client: mpsc::UnboundedSender<Bytes>,
     to_server: mpsc::UnboundedSender<Bytes>,
@@ -373,7 +373,6 @@ impl Near {
             client_waits: false,
             fetch: None,
             whole: None,
-            deferred: VecDeque::new(),
             warning: None,
             to_client,
             to_server,
@@ -453,8 +452,8 @@ impl Near {
 
     fn from_client(&mut self, raw: Bytes) {
         self.whole.take_if(|whole| whole.get().is_none());
-        if self.fetch.as_ref().is_some_and(|fetch| fetch.holds(&raw)) {
-            self.deferred.push_back(raw);
+        if let Some(fetch) = self.fetch.as_mut().filter(|fetch| fetch.holds(&raw)) {
+            fetch.held.push_back(raw);
             return;
         }
         let Ok(packet) = Packet::try_from(&mut raw.clone()) else { return self.unknown(&raw) };
@@ -691,7 +690,7 @@ impl Near {
         self.send_own(Then::FetchStat(handle.clone()), |id| Packet::Fstat(Fstat { id, handle: asked }));
         let ahead = matches!(wanted, Wanted::Read(_));
         let data = Vec::with_capacity(if ahead { existing.len() as usize } else { 0 });
-        self.fetch = Some(Fetch { path, handle, attrs: existing, base: 0, data, next: 0, waiting: 1, done: false, epoch: self.epoch, wanted });
+        self.fetch = Some(Fetch { path, handle, attrs: existing, base: 0, data, next: 0, waiting: 1, done: false, epoch: self.epoch, wanted, held: VecDeque::new() });
         if ahead {
             self.fetch_more(FETCH_WINDOW);
         }
@@ -769,7 +768,8 @@ impl Near {
     }
 
     fn end_fetch(&mut self, complete: bool) {
-        let Some(fetch) = self.fetch.take() else { return };
+        let Some(mut fetch) = self.fetch.take() else { return };
+        let held = std::mem::take(&mut fetch.held);
         let handle = fetch.handle.clone();
         self.send_own(Then::Pass, |id| Packet::Close(Close { id, handle }));
         let complete = complete && !(fetch.base > 0 && fetch.data.is_empty());
@@ -790,9 +790,7 @@ impl Near {
             }
             Wanted::Read(_) => {}
         }
-        while self.fetch.is_none()
-            && let Some(raw) = self.deferred.pop_front()
-        {
+        for raw in held {
             self.from_client(raw);
         }
     }
@@ -821,8 +819,10 @@ impl Near {
     }
 
     fn read_remote(&mut self, id: u32, handle: &str, offset: u64, len: u32, raw: &Bytes) {
-        if self.reads_whole(handle, offset, len) {
-            return self.deferred.push_back(raw.clone());
+        if self.reads_whole(handle, offset, len)
+            && let Some(fetch) = self.fetch.as_mut()
+        {
+            return fetch.held.push_back(raw.clone());
         }
         self.forward(Some(id), raw, Then::Pass);
     }
@@ -1620,6 +1620,42 @@ mod tests {
         rig.ask(|id| Packet::Read(Read { id, handle: r, offset: content.len() as u64, len: 64 }));
         rig.settle().await;
         assert!(matches!(rig.answer(), Packet::Data(d) if d.data == b"{\"other\":1}\n{\"ours\":1}\n"), "and reads the other session's line before its own");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_held_by_one_fetch_are_not_overtaken_when_the_next_fetch_starts() {
+        let (base, root, mut server) = sessions("order");
+        let content: String = (0..300_000).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        std::fs::write(root.join("big.jsonl"), &content).unwrap();
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        rig.ask(|id| Packet::Open(Open { id, filename: "/own.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
+        let own = handle(rig.answer());
+        rig.ask(|id| Packet::Open(Open { id, filename: "/big.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        rig.settle().await;
+        let h = handle(rig.answer());
+        rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: 0, len: (WHOLE_READ - PAGE) as u32 }));
+        rig.settle().await;
+        rig.answers();
+
+        rig.ask(|id| Packet::Open(Open { id, filename: "/old.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
+        rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: WHOLE_READ - PAGE, len: 1 }));
+        rig.ask(|id| Packet::Write(Write { id, handle: own.clone(), offset: 0, data: b"{\"n\":1}\n".to_vec() }));
+        while !matches!(rig.near.fetch, Some(Fetch { wanted: Wanted::Read(_), .. })) {
+            while let Ok(bytes) = rig.server.try_recv() {
+                rig.conn.write_all(&bytes).await.unwrap();
+            }
+            let len = rig.conn.read_u32().await.unwrap();
+            let mut packet = vec![0u8; len as usize];
+            rig.conn.read_exact(&mut packet).await.unwrap();
+            rig.near.from_server(Bytes::from(packet));
+        }
+        rig.ask(|id| Packet::Write(Write { id, handle: own.clone(), offset: 8, data: b"{\"n\":2}\n".to_vec() }));
+        rig.ask(|id| Packet::Close(Close { id, handle: own }));
+        rig.settle().await;
+        assert_eq!(std::fs::read_to_string(root.join("own.jsonl")).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
         std::fs::remove_dir_all(base).unwrap();
     }
 }

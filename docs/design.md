@@ -182,11 +182,17 @@ notice goes to stderr at once or, on a terminal, at the end of the session, sinc
 owns the terminal until then. While this machine is away, the near end keeps answering writes until
 16 MB are waiting to leave; then claude's next requests wait too. At the end the session waits until
 this machine has confirmed the last write. A transcript being resumed (`--resume <id>`, or the latest
-with `--continue`) comes whole with the warm start, up to 8 MB. A larger one, up to 64 MB, is fetched
-whole, in reads sent together, as soon as claude has asked for its first 512 KB or opens it to
-append to, and is answered on the remote machine from then on. Past 64 MB only the last megabyte is
-kept: appends and reads of the end are answered on the remote machine, and reads of what comes
-before go to this machine.
+with `--continue`) comes whole with the warm start, up to 8 MB.
+
+Any other transcript of up to 64 MB that claude reads from its start is fetched whole, a few reads
+at a time, once claude has asked for its first 512 KB. That read is answered from the fetched bytes,
+and so are opens to read the transcript in the next 10 seconds; every other request goes on
+meanwhile. When claude opens a transcript to append to, the near end asks this machine for its size
+and modification time. If the bytes it fetched still match, they become the copy at once. Otherwise
+a transcript of up to 8 MB is fetched then, and of a larger one only the last megabyte: appends and
+reads of the end are answered on the remote machine, and reads and writes of what comes before go
+to this machine. A transcript past 8 MB that is opened to write but not to append is written
+through, a round trip per write.
 
 A host with its own session store (`--session-mirror`) still gets claude's mirror frames, with the
 paths its store expects.

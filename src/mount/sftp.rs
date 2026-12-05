@@ -943,7 +943,7 @@ impl LineWriter {
     }
 
     pub fn write<F: Write + Seek>(&mut self, paths: &crate::mount::workdir::PathMap, file: &mut F, offset: u64, data: &[u8]) -> std::io::Result<()> {
-        if self.append || offset == self.next {
+        if !self.seeks(offset) {
             self.pending.extend_from_slice(data);
             self.next = offset.max(self.next) + data.len() as u64;
             self.flush(paths, file, false)
@@ -959,6 +959,10 @@ impl LineWriter {
     pub fn truncate(&mut self, size: u64) {
         self.pending.clear();
         self.next = size;
+    }
+
+    pub fn seeks(&self, offset: u64) -> bool {
+        !self.append && offset != self.next
     }
 
     pub fn flush<F: Write + Seek>(&mut self, paths: &crate::mount::workdir::PathMap, file: &mut F, all: bool) -> std::io::Result<()> {

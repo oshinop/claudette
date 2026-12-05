@@ -11,9 +11,9 @@ the remote machine whatever it can:
   first from a mount comes with the run, answered from the local machine's own server, so the mounts
   come up and claude starts without a round trip. The near end keeps lookups and listings for 10 s
   and answers absent names from complete listings. It writes transcripts behind, so once it has a
-  transcript's copy, claude's opens, writes and reads of it don't wait on the local machine. A
-  resumed transcript too large for the warm start is fetched in larger reads than claude's own
-  while claude first reads it.
+  transcript's copy, claude's opens and writes of it, and its reads of what the copy holds, don't
+  wait on the local machine. A resumed transcript too large for the warm start is fetched in larger
+  reads than claude's own while claude first reads it.
 - **Everything the run needs arrives first.** The session's settings, appended prompt, MCP
   configuration, the local tools' list and the mounts' warm starts are sent as soon as the
   connection opens, before claude starts.

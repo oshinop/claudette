@@ -191,7 +191,7 @@ reads on the way, and answers that handle from what it fetched until claude clos
 requests go on meanwhile. One transcript is fetched at a time; claude closing the handle, or an open
 that needs a fetch of its own, ends the fetch, and the reads it held go to this machine. For 10
 seconds the fetched bytes also answer new opens to read that transcript, unless a request changed it
-or another fetch started in between.
+or claude's reading of another transcript started a fetch in between.
 
 When claude opens a transcript to write and the near end has no copy of it, the open waits while the
 near end asks this machine for the file's size and modification time. If the bytes fetched in the

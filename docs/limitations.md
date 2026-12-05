@@ -87,8 +87,10 @@ These apply when you run `claude` in a terminal. Hosts such as T3 Code and Paseo
   closed terminal, a restart), no other process can take the session over, and the remote claude
   stops after `detach_timeout`, 12 hours by default.
 - A file you create, rename or delete on the local machine can take up to 10 s to show up in what
-  Claude Code reads by itself: settings, skills and `@` mentions. So can a change another program
-  makes to a transcript while Claude Code is loading it. The tools always see the current files.
+  Claude Code reads by itself: settings, skills and `@` mentions. The tools always see the current
+  files.
+- A change another program makes to a transcript that a session has loaded may not show up in that
+  session.
 - If the remote machine loses its view of your project mid-session, claudette says so, but claude
   keeps going without the project, and the session's transcript on the local machine stops at that
   point.

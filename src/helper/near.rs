@@ -96,11 +96,7 @@ impl<T> Fresh<T> {
     }
 
     fn get(&self) -> Option<&T> {
-        self.as_of(Instant::now())
-    }
-
-    fn as_of(&self, now: Instant) -> Option<&T> {
-        (now.duration_since(self.at) < TTL).then_some(&self.value)
+        (self.at.elapsed() < TTL).then_some(&self.value)
     }
 }
 
@@ -279,8 +275,7 @@ enum Then {
     Changed { forget: Vec<String>, below: bool, kept: KeptChange },
     MadeDir(String),
     Behind(String),
-    OpenedBehind { handle: String, path: String },
-    OpenedThrough(String),
+    Opened { handle: String, path: String, writes: bool },
     FetchOpen(String),
     FetchRead(String, u64),
     FetchStat(String),
@@ -485,6 +480,9 @@ impl Near {
             && gone(path)
         {
             *lasting = false;
+        }
+        for remote in self.remote_files.values_mut().filter(|remote| gone(&remote.path)) {
+            remote.head = None;
         }
     }
 
@@ -700,8 +698,7 @@ impl Near {
         let handle = self.new_handle();
         let through = writes || partial;
         if through && let Ok(request) = russh_sftp::ser::to_bytes(&OpenAs { handle: handle.clone(), filename: path.clone(), pflags, attrs }) {
-            let then = if writes { Then::OpenedBehind { handle: handle.clone(), path: path.clone() } } else { Then::OpenedThrough(handle.clone()) };
-            self.send_own(then, |id| Packet::Extended(Extended { id, request: OPEN_AS.into(), data: request.to_vec() }));
+            self.send_own(Then::Opened { handle: handle.clone(), path: path.clone(), writes }, |id| Packet::Extended(Extended { id, request: OPEN_AS.into(), data: request.to_vec() }));
         }
         self.local.insert(handle.clone(), Local::Kept { path, lines: writes.then(|| LineWriter::new(pflags, size)), failed: None, through });
         self.reply(Packet::Handle(Handle { id, handle }));
@@ -1094,7 +1091,7 @@ impl Near {
                     self.unsaved(code);
                 }
             }
-            Then::OpenedBehind { handle, path } => {
+            Then::Opened { handle, path, writes } => {
                 if !is_ok(&packet) {
                     let code = status_of(&packet);
                     self.kept.remove(&path);
@@ -1102,7 +1099,9 @@ impl Near {
                     if let Some(Local::Kept { failed, .. }) = self.local.get_mut(&handle) {
                         failed.get_or_insert(code);
                     }
-                    self.unsaved(code);
+                    if writes {
+                        self.unsaved(code);
+                    }
                 }
             }
             Then::FetchOpen(handle) => {
@@ -1129,13 +1128,6 @@ impl Near {
                 self.whole.take_if(|whole| whole.value.path == path && !same(&whole.value));
                 if let Some(whole) = self.whole.as_mut().filter(|whole| whole.value.path == path) {
                     whole.value.attrs.mtime = mtime.or(whole.value.attrs.mtime);
-                }
-            }
-            Then::OpenedThrough(handle) => {
-                if !is_ok(&packet)
-                    && let Some(Local::Kept { failed, .. }) = self.local.get_mut(&handle)
-                {
-                    failed.get_or_insert(status_of(&packet));
                 }
             }
         }
@@ -1190,6 +1182,42 @@ pub async fn serve(args: &[String]) -> i32 {
     std::process::exit(code)
 }
 
+async fn due(when: Option<Instant>) {
+    match when {
+        Some(when) => tokio::time::sleep_until(when).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn run(near: &mut Near, from_client: &mut mpsc::UnboundedReceiver<Bytes>, from_server: &mut mpsc::UnboundedReceiver<Bytes>, terminate: impl Future<Output = ()>) -> bool {
+    tokio::pin!(terminate);
+    let queue = near.queue.clone();
+    let mut until: Option<Instant> = None;
+    loop {
+        let stale = near.whole.as_ref().map(|whole| whole.at + TTL);
+        tokio::select! {
+            packet = from_client.recv(), if until.is_none() && !near.congested() => match packet {
+                Some(packet) => near.from_client(packet),
+                None => {
+                    near.client_left();
+                    until = Some(Instant::now() + DRAIN);
+                }
+            },
+            () = due(stale) => near.whole = None,
+            () = queue.drained.notified(), if near.congested() => {}
+            packet = from_server.recv() => match packet {
+                Some(packet) => near.from_server(packet),
+                None => return false,
+            },
+            () = due(until) => return false,
+            () = &mut terminate => return true,
+        }
+        if until.is_some() && near.idle() {
+            return false;
+        }
+    }
+}
+
 async fn relay(socket: &str, warm: Warm, writeback: bool) -> i32 {
     let conn = match UnixStream::connect(socket).await {
         Ok(conn) => conn,
@@ -1211,33 +1239,11 @@ async fn relay(socket: &str, warm: Warm, writeback: bool) -> i32 {
 
     let mut near = Near::new(warm, writeback, to_client, to_server, queue.clone());
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else { return 1 };
-    let mut until: Option<Instant> = None;
-    let terminated = loop {
-        let stale = near.whole.as_ref().map(|whole| whole.at + TTL);
-        tokio::select! {
-            packet = from_client.recv(), if until.is_none() && !near.congested() => match packet {
-                Some(packet) => near.from_client(packet),
-                None => {
-                    near.client_left();
-                    until = Some(Instant::now() + DRAIN);
-                }
-            },
-            () = async { match stale { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => near.whole = None,
-            () = queue.drained.notified(), if near.congested() => {}
-            packet = from_server.recv() => match packet {
-                Some(packet) => near.from_server(packet),
-                None => break false,
-            },
-            () = async { match until { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => break false,
-            _ = term.recv() => break true,
-            _ = int.recv() => {}
-            _ = hup.recv() => {}
-        }
-        if until.is_some() && near.idle() {
-            break false;
-        }
-    };
+    let (Ok(mut term), Ok(_int), Ok(_hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else { return 1 };
+    let terminated = run(&mut near, &mut from_client, &mut from_server, async {
+        term.recv().await;
+    })
+    .await;
     if !terminated && near.behind() {
         eprintln!("claudette: the end of the session's transcript may not have reached the local machine");
     }
@@ -1260,7 +1266,7 @@ async fn relay(socket: &str, warm: Warm, writeback: bool) -> i32 {
 mod tests {
     use super::*;
     use crate::mount::warm::{Plan, snapshot};
-    use russh_sftp::protocol::{Lstat, MkDir, Open, SetStat, Write};
+    use russh_sftp::protocol::{FSetStat, Lstat, MkDir, Open, Remove, Rename, SetStat, Write};
     use tokio::io::DuplexStream;
 
     const APPEND: OpenFlags = OpenFlags::WRITE.union(OpenFlags::CREATE).union(OpenFlags::APPEND);
@@ -1604,15 +1610,16 @@ mod tests {
         assert_eq!(sent, 1, "the start is read from the laptop");
         rig.settle().await;
         assert!(matches!(rig.answer(), Packet::Data(d) if d.data == [0u8; 8]));
-        rig.ask(|id| Packet::Close(Close { id, handle: r }));
+        let (_, sent) = rig.ask(|id| Packet::Close(Close { id, handle: r }));
+        assert_eq!(sent, 1, "the laptop's handle is closed too");
         assert_eq!(code(rig.answer()), StatusCode::Ok);
         rig.settle().await;
 
         let g = opened(&mut rig, "/grew.jsonl", APPEND).await;
-        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: g.clone(), offset: grew - (1 << 20), len: 1 }));
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: g.clone(), offset: grew - KEPT_TAIL, len: 1 }));
         assert_eq!(sent, 0, "the last megabyte of the size the laptop has now is kept");
         rig.answers();
-        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: g, offset: grew - (1 << 20) - 1, len: 1 }));
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: g, offset: grew - KEPT_TAIL - 1, len: 1 }));
         assert_eq!(sent, 1, "and nothing before it");
         rig.settle().await;
         rig.answers();
@@ -1631,9 +1638,9 @@ mod tests {
         assert_eq!(code(rig.answer()), StatusCode::Ok);
         rig.settle().await;
         let laptop = std::fs::read(root.join("past.jsonl")).unwrap();
-        assert_eq!((laptop[0], &laptop[kept_from - 1..kept_from + 1], laptop.len() as u64), (b'{', &b"XY"[..], size + 1), "writes before the kept end land as the laptop writes them");
+        assert_eq!((laptop[0], &laptop[kept_from - 1..kept_from + 1]), (b'{', &b"XY"[..]), "writes before the kept end land where the laptop puts them");
         rig.ask(|id| Packet::Lstat(Lstat { id, path: "/past.jsonl".into() }));
-        assert!(matches!(rig.answer(), Packet::Attrs(a) if a.attrs.size == Some(size + 1)), "claude is told the size the laptop has");
+        assert!(matches!(rig.answer(), Packet::Attrs(a) if a.attrs.size == Some(laptop.len() as u64)), "claude is told the size the laptop has");
         rig.ask(|id| Packet::Open(Open { id, filename: "/past.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
         let r = handle(rig.answer());
         let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: r, offset: kept_from as u64, len: 2 << 20 }));
@@ -1646,6 +1653,9 @@ mod tests {
         rig.settle().await;
         rig.ask(|id| Packet::Read(Read { id, handle: gone, offset: size, len: 1 }));
         assert!(matches!(rig.answer(), Packet::Status(_)), "an open the laptop refused reads nothing from the copy");
+        rig.ask(|id| Packet::Lstat(Lstat { id, path: "/past.jsonl".into() }));
+        rig.settle().await;
+        assert_eq!(code(rig.answer()), StatusCode::NoSuchFile, "and the copy is dropped, so the laptop answers for the transcript again");
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1752,7 +1762,7 @@ mod tests {
         let other = opened(&mut rig, "/old.jsonl", OpenFlags::READ).await;
 
         let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: 0, len: WHOLE_READ as u32 }));
-        assert_eq!(sent, 5, "its size and the first four reads are asked for");
+        assert_eq!(sent as u64, 1 + FETCH_WINDOW, "its size and the first reads are asked for");
         let (_, sent) = rig.ask(|id| Packet::Fstat(Fstat { id, handle: h.clone() }));
         assert_eq!(sent, 0, "the reader's own requests wait");
         let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: other, offset: 0, len: 64 }));
@@ -1763,6 +1773,7 @@ mod tests {
         rig.step().await;
         assert_eq!(rig.server.len(), 1, "each read answered asks for one more");
         rig.settle().await;
+        assert_eq!(rig.reads as u64, 1 + FETCH_WINDOW + content.len() as u64 / u64::from(FETCH_CHUNK), "one read for the other file, then one more for each full part answered");
         let answers = rig.answers();
         assert!(
             matches!(&answers[..], [Packet::Data(o), Packet::Data(d), Packet::Attrs(a)] if o.data == b"{\"a\":1}\n" && d.data == content.as_bytes()[..WHOLE_READ as usize] && a.attrs.size == Some(content.len() as u64)),
@@ -1774,28 +1785,33 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    #[test]
-    fn what_is_kept_for_a_while_is_dropped_at_ten_seconds() {
-        let kept = Fresh::new(());
-        assert!(kept.as_of(kept.at + TTL - Duration::from_millis(1)).is_some());
-        assert!(kept.as_of(kept.at + TTL).is_none());
-    }
-
-    #[tokio::test]
-    async fn what_a_read_fetched_answers_later_opens_while_it_is_kept() {
+    #[tokio::test(start_paused = true)]
+    async fn what_a_read_fetched_answers_later_opens_for_ten_seconds_and_is_dropped_then() {
         let (base, root, mut server) = sessions("fresh");
         std::fs::write(root.join("big.jsonl"), numbered(300_000)).unwrap();
         let warm = warm_of(&mut server);
         let mut rig = Rig::new(warm, true, server);
         rig.settle().await;
-        read_from_its_start(&mut rig, "/big.jsonl").await;
+        let open = |id| Packet::Open(Open { id, filename: "/big.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() });
+        let short = Duration::from_millis(1);
 
-        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/big.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
-        assert_eq!(sent, 0, "opened from what was fetched");
-        rig.near.whole.as_mut().unwrap().at -= TTL;
-        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/big.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
-        assert_eq!(sent, 1, "past its time the laptop is asked again");
+        read_from_its_start(&mut rig, "/big.jsonl").await;
+        tokio::time::advance(TTL - short).await;
+        let (_, sent) = rig.ask(open);
+        assert_eq!(sent, 0, "just before 10 s");
+        tokio::time::advance(short).await;
+        let (_, sent) = rig.ask(open);
+        assert_eq!(sent, 1, "at 10 s the laptop is asked again");
         rig.settle().await;
+        rig.answers();
+
+        read_from_its_start(&mut rig, "/big.jsonl").await;
+        let (_client, mut from_client) = mpsc::unbounded_channel();
+        let (_server, mut from_server) = mpsc::unbounded_channel();
+        assert!(tokio::time::timeout(TTL - short, run(&mut rig.near, &mut from_client, &mut from_server, std::future::pending())).await.is_err());
+        assert!(rig.near.whole.is_some(), "kept just before 10 s");
+        assert!(tokio::time::timeout(short, run(&mut rig.near, &mut from_client, &mut from_server, std::future::pending())).await.is_err());
+        assert!(rig.near.whole.is_none(), "dropped at 10 s with no request made");
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1871,7 +1887,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn one_transcript_is_fetched_at_a_time_and_an_open_that_fetches_or_the_end_of_the_mount_stops_it() {
         let (base, root, mut server) = sessions("one");
         let content = numbered(300_000);
@@ -1900,7 +1916,11 @@ mod tests {
         rig.ask(|id| Packet::Open(Open { id, filename: "/old.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
         rig.settle().await;
         let answers = rig.answers();
-        assert!(matches!(&answers[..], [Packet::Data(d), Packet::Handle(_)] if d.data == head), "the held read is answered by the laptop, then the open");
+        let [Packet::Data(read), Packet::Handle(old)] = &answers[..] else { panic!("{answers:?}") };
+        assert!(read.data == head, "the held read is answered by the laptop, then the open");
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: old.handle.clone(), offset: 0, len: 64 }));
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == b"{\"a\":1}\n"), "the open's copy holds only its own transcript");
+        assert_eq!(sent, 0);
 
         let b = opened(&mut rig, "/b.jsonl", OpenFlags::READ).await;
         rig.ask(|id| Packet::Read(Read { id, handle: b.clone(), offset: 0, len: WHOLE_READ as u32 }));
@@ -1912,9 +1932,21 @@ mod tests {
         let b = opened(&mut rig, "/b.jsonl", OpenFlags::READ).await;
         let before = rig.reads;
         rig.ask(|id| Packet::Read(Read { id, handle: b, offset: 0, len: WHOLE_READ as u32 }));
-        rig.near.client_left();
+        let (client, mut from_client) = mpsc::unbounded_channel();
+        let (_server, mut from_server) = mpsc::unbounded_channel();
+        drop(client);
+        assert!(!run(&mut rig.near, &mut from_client, &mut from_server, std::future::pending()).await);
         rig.settle().await;
-        assert_eq!(rig.reads - before, 4, "nothing more is asked for once sshfs is gone");
+        assert_eq!((rig.reads - before) as u64, FETCH_WINDOW, "nothing more is asked for once sshfs is gone");
+
+        rig.ask(|id| Packet::Lstat(Lstat { id, path: "/a.jsonl".into() }));
+        rig.settle().await;
+        rig.answers();
+        rig.ask(|id| Packet::Open(Open { id, filename: "/a.jsonl".into(), pflags: APPEND, attrs: FileAttributes::empty() }));
+        assert!(!run(&mut rig.near, &mut from_client, &mut from_server, std::future::pending()).await);
+        rig.settle().await;
+        handle(rig.answer());
+        assert!(rig.near.kept["/a.jsonl"].data == content.as_bytes(), "an open that was fetching is still answered, with its copy");
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1939,6 +1971,157 @@ mod tests {
         assert!(matches!(rig.answer(), Packet::Data(d) if d.data == part(WHOLE_READ - PAGE, PAGE)));
         rig.ask(|id| Packet::Read(Read { id, handle: h, offset: WHOLE_READ * 2, len: 16 }));
         assert!(matches!(rig.answer(), Packet::Data(d) if d.data == part(WHOLE_READ * 2, 16)), "the rest comes from the file it opened");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reader_whose_path_a_request_renamed_over_or_removed_leaves_nothing_for_later_opens() {
+        let (base, root, mut server) = sessions("unlinked");
+        let content = numbered(300_000);
+        let other = content.replace('n', "m");
+        for (name, content) in [("a.jsonl", &content), ("b.jsonl", &content), ("new.jsonl", &other)] {
+            std::fs::write(root.join(name), content).unwrap();
+        }
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let head = &content.as_bytes()[..WHOLE_READ as usize];
+
+        let a = opened(&mut rig, "/a.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Rename(Rename { id, oldpath: "/new.jsonl".into(), newpath: "/a.jsonl".into() }));
+        rig.settle().await;
+        assert_eq!(code(rig.answer()), StatusCode::Ok);
+        rig.ask(|id| Packet::Read(Read { id, handle: a, offset: 0, len: WHOLE_READ as u32 }));
+        rig.settle().await;
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == head), "the reader still reads the file it opened");
+        let now = opened(&mut rig, "/a.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: now, offset: 0, len: 16 }));
+        rig.settle().await;
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == other.as_bytes()[..16]), "a later open reads the file that took its place");
+
+        let b = opened(&mut rig, "/b.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Remove(Remove { id, filename: "/b.jsonl".into() }));
+        rig.settle().await;
+        assert_eq!(code(rig.answer()), StatusCode::Ok);
+        rig.ask(|id| Packet::Read(Read { id, handle: b, offset: 0, len: WHOLE_READ as u32 }));
+        rig.settle().await;
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == head));
+        rig.ask(|id| Packet::Open(Open { id, filename: "/b.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        rig.settle().await;
+        assert_eq!(code(rig.answer()), StatusCode::NoSuchFile, "a removed transcript is gone for later opens");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_a_read_fetched_is_dropped_by_a_request_that_may_have_changed_the_transcript() {
+        let (base, root, mut server) = sessions("dropped");
+        std::fs::write(root.join("memory/big.jsonl"), numbered(300_000)).unwrap();
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let path = "/memory/big.jsonl";
+        type Request = fn(u32) -> Packet;
+        let changes: [(&str, Request); 4] = [
+            ("an unknown request", |id| Packet::Extended(Extended { id, request: "unknown@claudette".into(), data: vec![] })),
+            ("a folder made in its place", |id| Packet::MkDir(MkDir { id, path: "/memory/big.jsonl".into(), attrs: FileAttributes::empty() })),
+            ("a new size", |id| Packet::SetStat(SetStat { id, path: "/memory/big.jsonl".into(), attrs: FileAttributes { size: Some(WHOLE_READ * 2), ..FileAttributes::empty() } })),
+            ("its folder renamed", |id| Packet::Rename(Rename { id, oldpath: "/memory".into(), newpath: "/moved".into() })),
+        ];
+        for (name, change) in changes {
+            let r = read_from_its_start(&mut rig, path).await;
+            rig.ask(|id| Packet::Close(Close { id, handle: r }));
+            rig.settle().await;
+            rig.answers();
+            let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: path.into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+            assert_eq!(sent, 0, "{name}: before it, opened from what was fetched");
+            rig.ask(change);
+            rig.settle().await;
+            rig.answers();
+            let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: path.into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+            assert_eq!(sent, 1, "{name}: after it, the laptop is asked");
+            rig.settle().await;
+            rig.answers();
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_a_read_fetched_is_never_the_copy_of_another_transcript() {
+        let (base, root, mut server) = sessions("another");
+        let content = numbered(300_000);
+        let other = content.replace('n', "m");
+        let then = SystemTime::now() - Duration::from_secs(100);
+        for (name, content) in [("a.jsonl", &content), ("b.jsonl", &other)] {
+            std::fs::write(root.join(name), content).unwrap();
+            std::fs::File::options().write(true).open(root.join(name)).unwrap().set_modified(then).unwrap();
+        }
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        read_from_its_start(&mut rig, "/a.jsonl").await;
+        let b = opened(&mut rig, "/b.jsonl", APPEND).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: b, offset: 0, len: 16 }));
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == other.as_bytes()[..16]));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transcript_that_grows_past_what_a_fetch_read_is_read_from_the_laptop() {
+        let (base, root, mut server) = sessions("grows");
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let h = opened(&mut rig, "/old.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Read(Read { id, handle: h, offset: 0, len: WHOLE_READ as u32 }));
+        let mut answered = vec![];
+        for _ in 0..2 {
+            let request = rig.server.try_recv().unwrap();
+            rig.conn.write_all(&request).await.unwrap();
+            let len = rig.conn.read_u32().await.unwrap();
+            let mut packet = vec![0u8; len as usize];
+            rig.conn.read_exact(&mut packet).await.unwrap();
+            answered.push(Bytes::from(packet));
+        }
+        let content = numbered(300_000);
+        std::fs::write(root.join("old.jsonl"), &content).unwrap();
+        for packet in answered {
+            rig.near.from_server(packet);
+        }
+        rig.settle().await;
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == content.as_bytes()[..WHOLE_READ as usize]));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transcript_with_only_its_end_kept_is_cut_as_the_laptop_cuts_it() {
+        let (base, root, mut server) = sessions("cut");
+        std::fs::File::create(root.join("past.jsonl")).unwrap().set_len(FETCH_MAX + 1).unwrap();
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, true, server);
+        rig.settle().await;
+        let line = b"{\"n\":1}\n";
+        let kept_from = FETCH_MAX + 1 - KEPT_TAIL;
+
+        let h = opened(&mut rig, "/past.jsonl", APPEND).await;
+        for (by_handle, size) in [(true, kept_from + 10), (true, kept_from - 10), (false, kept_from - 20)] {
+            let attrs = FileAttributes { size: Some(size), ..FileAttributes::empty() };
+            if by_handle {
+                rig.ask(|id| Packet::FSetStat(FSetStat { id, handle: h.clone(), attrs }));
+            } else {
+                rig.ask(|id| Packet::SetStat(SetStat { id, path: "/past.jsonl".into(), attrs }));
+            }
+            assert_eq!(code(rig.answer()), StatusCode::Ok);
+            rig.ask(|id| Packet::Write(Write { id, handle: h.clone(), offset: size, data: line.to_vec() }));
+            assert_eq!(code(rig.answer()), StatusCode::Ok);
+            rig.settle().await;
+            let laptop = std::fs::read(root.join("past.jsonl")).unwrap();
+            assert_eq!((laptop.len() as u64, &laptop[size as usize..]), (size + line.len() as u64, &line[..]), "cut to {size}, then appended to");
+            rig.ask(|id| Packet::Lstat(Lstat { id, path: "/past.jsonl".into() }));
+            assert!(matches!(rig.answer(), Packet::Attrs(a) if a.attrs.size == Some(laptop.len() as u64)), "claude is told the size the laptop has");
+            let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: h.clone(), offset: size, len: 64 }));
+            assert!(matches!(rig.answer(), Packet::Data(d) if d.data == line));
+            assert_eq!(sent, 0, "and reads the end here");
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 }

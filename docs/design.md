@@ -45,8 +45,7 @@ machine, and `sshfs -o passive` mounts it there. claude runs in the mounted proj
   for as long as that server is gone. Every 2 seconds the run checks each mount's sshfs and, on
   macOS, the `go-nfsv4` it started; when either has died, it stops the other and force-unmounts
   the mount, so claude's reads there fail instead of waiting. The plugin store that
-  `claudette plugin` mounts is watched the same way. The run finds those servers with `pgrep`, so a
-  remote machine without it starts no session.
+  `claudette plugin` mounts is watched the same way.
 - When the run's shell on the remote machine ends, the holder stops whatever it left: the processes
   of its group, the `go-nfsv4` servers they started, which run in sessions of their own, and their
   mounts, then removes the run's files. This covers a shell killed with SIGKILL, whose own cleanup
@@ -144,11 +143,6 @@ When the connection drops (this machine sleeps, the network changes, ssh dies), 
 - claudette reconnects on a new ssh connection after one second, then backs off to every 15
   seconds, and says so on stderr. Each side resends the frames the other had not acknowledged, so
   nothing is lost or repeated.
-- ssh's keepalive (15 seconds, three times) notices a dead connection on this machine. The remote
-  machine's end can't rely on it: sshd there may keep a connection to a machine that went away
-  open for hours. So either side drops a connection that has taken none of the frames written to
-  it for 60 seconds, and the session waits for claudette as above, instead of holding every frame
-  behind the one that is stuck.
 - The holder keeps a session whose claudette never comes back for `detach_timeout` (12 hours
   by default), then stops claude and cleans up. A new claudette cannot take over a waiting session:
   if this machine's process is gone, the session is too.

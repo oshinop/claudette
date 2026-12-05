@@ -381,18 +381,14 @@ mod tests {
 
     fn watched(steps: &str) -> (String, String, Vec<String>, std::path::PathBuf) {
         let base = crate::ssh::tests::tempdir();
-        let fake = base.join("bin");
-        std::fs::create_dir(&fake).unwrap();
         let log = base.join("unmounted");
-        std::fs::write(fake.join("fusermount3"), format!("#!/bin/sh\necho \"$@\" >>{}\n", shell_quote(log.to_str().unwrap()))).unwrap();
-        std::fs::set_permissions(fake.join("fusermount3"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let script = format!(
-            "T={t}\nsh -c 'sleep 30 & sleep 30' & P0=$!\nsh -c 'sleep 30 & sleep 30' & P1=$!\nsleep 0.3\nC0=$(pgrep -P $P0); C1=$(pgrep -P $P1)\n{watch}\nsleep 0.3\n{steps}\nkill -0 $P0 2>/dev/null && echo alive: sshfs\nfor c in $C0 $C1; do kill -0 $c 2>/dev/null && echo alive: server; done\nkill -0 $WATCH 2>/dev/null && echo alive: watcher\nkill $P0 $P1 $C0 $C1 $WATCH 2>/dev/null; true",
+            "T={t}\nfusermount3() {{ echo \"$@\" >>{log}; }}\nsh -c 'sleep 30 & sleep 30' & P0=$!\nsh -c 'sleep 30 & sleep 30' & P1=$!\nsleep 0.3\nC0=$(pgrep -P $P0); C1=$(pgrep -P $P1)\n{watch}\nsleep 0.3\n{steps}\nkill -0 $P0 2>/dev/null && echo alive: sshfs\nfor c in $C0 $C1; do kill -0 $c 2>/dev/null && echo alive: server; done\nkill -0 $WATCH 2>/dev/null && echo alive: watcher\nkill $P0 $P1 $C0 $C1 $WATCH 2>/dev/null; true",
             t = shell_quote(base.join("t").to_str().unwrap()),
+            log = shell_quote(log.to_str().unwrap()),
             watch = watch_line(&["\"$T.project\"", "\"$T.config\""], MOUNT_ENDED),
         );
-        let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap_or_default());
-        let out = std::process::Command::new("sh").arg("-c").arg(&script).env("PATH", path).output().unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let mut unmounted: Vec<String> = std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_owned).collect();
         unmounted.sort();

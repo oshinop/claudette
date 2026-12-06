@@ -129,7 +129,9 @@ pub fn mount(cwd: &Path, forwards: &Forwards, delivered: &Delivered) -> Script {
         }
     }
     setup.extend([
-        "if command -v bwrap >/dev/null 2>&1 || mount | grep -qF \" on $W \"; then M=$(mktemp -d \"$W.XXXXXX\") || exit 1; else M=\"$W\"; fi".to_owned(),
+        "if command -v bwrap >/dev/null 2>&1; then M=$(mktemp -d \"$W.XXXXXX\") || exit 1".to_owned(),
+        "elif exec 8<\"$W\" && \"$CLAUDETTE_HELPER\" __helper claim <&8 && ! mount | grep -qF \" on $W \"; then M=\"$W\"".to_owned(),
+        "else M=$(mktemp -d \"$W.XXXXXX\") || exit 1; fi".to_owned(),
         "O=passive,uid=$(id -u),gid=$(id -g),cache=no,entry_timeout=10,negative_timeout=10".to_owned(),
         "CO=passive,uid=$(id -u),gid=$(id -g),cache=no,entry_timeout=0,negative_timeout=0,attr_timeout=0".to_owned(),
         "[ \"$(uname)\" = Darwin ] && O=\"$O,noappledouble,volname=claudette\" && CO=\"$CO,nolocalcaches,noappledouble,volname=claudette-config\"".to_owned(),

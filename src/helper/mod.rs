@@ -4,8 +4,10 @@ pub mod holder;
 pub mod near;
 pub mod reclaim;
 
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 
+use nix::fcntl::{Flock, FlockArg};
 use serde_json::{Map, Value, json};
 
 pub fn control_path(run: &str) -> PathBuf {
@@ -49,6 +51,13 @@ pub fn main(args: &[String]) -> i32 {
         (Some("config"), _) => runtime.block_on(config::serve(&args[1..])),
         (Some("probe"), None) => runtime.block_on(probe()),
         (Some("prune"), None) => builds::prune(),
+        (Some("claim"), None) => match std::io::stdin().as_fd().try_clone_to_owned().ok().and_then(claim) {
+            Some(held_by_the_caller) => {
+                std::mem::forget(held_by_the_caller);
+                0
+            }
+            None => 1,
+        },
         (Some("open"), Some(socket)) if args.len() <= 3 && !args.get(2).is_some_and(|url| url.contains('\n')) => {
             runtime.block_on(viahost::gate::open(std::path::Path::new(socket), args.get(2).map(String::as_str), "claudette"))
         }
@@ -67,6 +76,10 @@ fn forget_ssh_session() {
     for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|n| n.starts_with("SSH_"))) {
         unsafe { std::env::remove_var(name) };
     }
+}
+
+fn claim(folder: OwnedFd) -> Option<Flock<OwnedFd>> {
+    Flock::lock(folder, FlockArg::LockExclusiveNonblock).ok()
 }
 
 fn relay(socket: &str) -> i32 {
@@ -155,5 +168,17 @@ mod tests {
     fn run_ids_are_checked() {
         assert!(valid_run("0123456789abcdef"));
         assert!(!valid_run("../../etc/passwd"));
+    }
+
+    #[test]
+    fn a_folder_is_claimed_by_one_holder_until_it_lets_go() {
+        let dir = std::env::temp_dir().join(format!("ct-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || OwnedFd::from(std::fs::File::open(&dir).unwrap());
+        let first = claim(open()).expect("the first claim holds");
+        assert!(claim(open()).is_none());
+        drop(first);
+        assert!(claim(open()).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

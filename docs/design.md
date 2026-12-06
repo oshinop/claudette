@@ -146,6 +146,10 @@ When the connection drops (this machine sleeps, the network changes, ssh dies), 
 - The holder keeps a session whose claudette never comes back for `detach_timeout` (12 hours
   by default), then stops claude and cleans up. A new claudette cannot take over a waiting session:
   if this machine's process is gone, the session is too.
+- While the connection is down, pressing Ctrl-C twice in a terminal session, or sending claudette
+  SIGINT, SIGTERM or SIGHUP, ends claudette on this machine at once. The holder then keeps the
+  session as above. A Ctrl-C pressed during the outage is not passed on after a reconnect; other
+  keys are.
 
 The helper runs outside the sandbox; claude and everything it starts stay inside it.
 

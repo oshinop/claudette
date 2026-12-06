@@ -129,9 +129,9 @@ pub async fn session(config: &Config, argv: &[String], cwd: &Path) -> anyhow::Re
                 None => break tunnel.wait().await,
             },
             code = tunnel.wait() => break code,
-            _ = int.recv() => tunnel.signal(libc::SIGTERM).await,
-            _ = term.recv() => tunnel.signal(libc::SIGTERM).await,
-            _ = hup.recv() => tunnel.signal(libc::SIGTERM).await,
+            _ = int.recv() => if tunnel.connected() { tunnel.signal(libc::SIGTERM).await } else { break Ok(128 + libc::SIGINT) },
+            _ = term.recv() => if tunnel.connected() { tunnel.signal(libc::SIGTERM).await } else { break Ok(128 + libc::SIGTERM) },
+            _ = hup.recv() => if tunnel.connected() { tunnel.signal(libc::SIGTERM).await } else { break Ok(128 + libc::SIGHUP) },
         }
     };
     while let Ok((chan, Some(bytes))) = output.try_recv() {

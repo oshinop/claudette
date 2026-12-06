@@ -17,6 +17,7 @@ mod plugins;
 mod prompt;
 mod relay;
 mod run;
+mod screen;
 mod sdk;
 mod settings;
 mod setup;

@@ -256,6 +256,7 @@ impl Holder {
                 }
             }
             Frame::Signal(n) => self.signal(n),
+            Frame::Continue => self.signal(libc::SIGCONT),
             Frame::Bye => {
                 self.bye.store(true, Ordering::SeqCst);
                 self.ended.notify_one();

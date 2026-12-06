@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use crate::config::{Config, is_ssh_binary};
 use crate::link::{Frame, GONE, Link, MISSING, PROTOCOL, READY, STDIO, Start, read_frame};
 use crate::log::{trace, warn};
+use crate::screen::{Modes, has_suspend_key, without_interrupts};
 use crate::ssh::shell_quote;
 
 pub use crate::sockets::RunFile;
@@ -242,6 +243,10 @@ impl Tunnel {
         self.link.send(&Frame::Signal(signal)).await;
     }
 
+    pub fn connected(&self) -> bool {
+        self.link.attached()
+    }
+
     pub async fn wait(&self) -> anyhow::Result<i32> {
         let mut exit = self.exit.clone();
         let result = exit.wait_for(Option::is_some).await.map_err(|_| anyhow::anyhow!("the connection to the session ended"))?.clone();
@@ -261,8 +266,9 @@ impl Tunnel {
 
     pub async fn attach_stdio(&self, mut output: Output, tty: bool) -> anyhow::Result<i32> {
         use tokio::signal::unix::{SignalKind, signal};
+        use tokio::time::Instant;
         let _held = tty.then(crate::log::hold_warnings);
-        let _raw = tty.then(RawMode::enter).flatten();
+        let mut raw = tty.then(RawMode::enter).flatten();
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         std::thread::spawn(move || {
             use std::io::Read;
@@ -270,6 +276,7 @@ impl Tunnel {
             let mut buf = [0u8; 8192];
             loop {
                 match stdin.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Ok(0) | Err(_) => {
                         let _ = in_tx.send(None);
                         break;
@@ -284,16 +291,46 @@ impl Tunnel {
         });
         let (mut winch, mut int, mut term, mut hup) =
             (signal(SignalKind::window_change())?, signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
+        if tty && let Some((rows, cols)) = terminal_size() {
+            self.resize(rows, cols).await;
+        }
         let mut stdin_open = true;
-        let code = loop {
+        let mut modes = Modes::default();
+        let mut interrupts_while_away = 0;
+        let (mut suspend_expected_until, mut suspend_at): (Option<Instant>, Option<Instant>) = (None, None);
+        let result = loop {
             tokio::select! {
                 item = output.recv() => match item {
-                    Some((chan, Some(bytes))) => write_out(chan, &bytes),
+                    Some((chan, Some(bytes))) => {
+                        write_out(chan, &bytes);
+                        if tty && chan == STDIO {
+                            modes.follow(&bytes);
+                            if suspend_expected_until.is_some_and(|until| Instant::now() < until) && modes.plain() {
+                                (suspend_expected_until, suspend_at) = (None, Some(Instant::now() + SUSPEND_SETTLE));
+                            }
+                        }
+                    }
                     Some((_, None)) => {}
-                    None => break self.wait().await?,
+                    None => break self.wait().await,
                 },
                 input = in_rx.recv(), if stdin_open => match input {
-                    Some(Some(bytes)) => self.write(bytes).await,
+                    Some(Some(bytes)) if tty && !self.connected() => {
+                        let (kept, interrupts) = without_interrupts(&bytes);
+                        interrupts_while_away += interrupts;
+                        if interrupts_while_away >= INTERRUPTS_TO_LEAVE_WHILE_AWAY {
+                            break Ok(128 + libc::SIGINT);
+                        }
+                        if !kept.is_empty() {
+                            self.write(kept).await;
+                        }
+                    }
+                    Some(Some(bytes)) => {
+                        interrupts_while_away = 0;
+                        if tty && !modes.plain() && has_suspend_key(&bytes) {
+                            suspend_expected_until = Some(Instant::now() + SUSPEND_WATCH);
+                        }
+                        self.write(bytes).await;
+                    }
                     _ => {
                         stdin_open = false;
                         if !tty {
@@ -301,23 +338,47 @@ impl Tunnel {
                         }
                     }
                 },
+                _ = tokio::time::sleep_until(suspend_at.unwrap_or_else(Instant::now)), if suspend_at.is_some() => {
+                    suspend_at = None;
+                    if modes.plain() {
+                        drop(raw.take());
+                        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(0), nix::sys::signal::Signal::SIGTSTP);
+                        raw = RawMode::enter();
+                        self.link.send(&Frame::Continue).await;
+                        if let Some((rows, cols)) = terminal_size() {
+                            self.resize(rows, cols).await;
+                        }
+                    }
+                }
                 _ = winch.recv() => {
                     if let Some((rows, cols)) = terminal_size() {
                         self.resize(rows, cols).await;
                     }
                 }
-                _ = int.recv() => self.signal(libc::SIGINT).await,
-                _ = term.recv() => self.signal(libc::SIGTERM).await,
-                _ = hup.recv() => self.signal(libc::SIGHUP).await,
-                code = self.wait() => break code?,
+                _ = int.recv() => if self.connected() { self.signal(libc::SIGINT).await } else { break Ok(128 + libc::SIGINT) },
+                _ = term.recv() => if self.connected() { self.signal(libc::SIGTERM).await } else { break Ok(128 + libc::SIGTERM) },
+                _ = hup.recv() => if self.connected() { self.signal(libc::SIGHUP).await } else { break Ok(128 + libc::SIGHUP) },
+                code = self.wait() => break code,
             }
         };
         while let Ok((chan, Some(bytes))) = output.try_recv() {
             write_out(chan, &bytes);
+            if tty && chan == STDIO {
+                modes.follow(&bytes);
+            }
         }
-        Ok(code)
+        if tty && !modes.plain() {
+            write_out(STDIO, &[modes.restore().as_slice(), LEAVE_THE_INTERFACE].concat());
+        }
+        drop(raw);
+        result
     }
 }
+
+const LEAVE_THE_INTERFACE: &[u8] = b"\x1b[0m\r\n\x1b[J";
+const INTERRUPTS_TO_LEAVE_WHILE_AWAY: usize = 2;
+const SUSPEND_WATCH: Duration = Duration::from_secs(3);
+const SUSPEND_SETTLE: Duration = Duration::from_millis(150);
 
 fn write_out(chan: u32, bytes: &[u8]) {
     use std::io::Write;

@@ -102,3 +102,5 @@ These apply when you run `claude` in a terminal. Hosts such as T3 Code and Paseo
 - Background Bash commands write to a file that the model reads. Hosts that show Claude Code's own
   background-task output live, as T3 Code does, see only the final result.
 - Claude Code's temporary files on the remote machine go away when the session ends.
+- Ctrl-Z stops claudette on the local machine and `fg` brings the interface back, but the remote
+  claude is not stopped: a turn in progress carries on while the session is suspended.

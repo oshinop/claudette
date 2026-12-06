@@ -65,6 +65,7 @@ pub enum Frame {
     Ack(u64),
     Deliver(Vec<u8>),
     Notice(String),
+    Continue,
 }
 
 impl Frame {
@@ -82,6 +83,7 @@ impl Frame {
             Frame::Bye => 9,
             Frame::Ack(_) => 10,
             Frame::Deliver(_) => 11,
+            Frame::Continue => 14,
             Frame::Notice(_) => 12,
         }
     }
@@ -95,7 +97,7 @@ impl Frame {
             Frame::Close(chan) => chan.to_be_bytes().to_vec(),
             Frame::Resize { rows, cols } => [rows.to_be_bytes(), cols.to_be_bytes()].concat(),
             Frame::Signal(n) | Frame::Exit(n) => n.to_be_bytes().to_vec(),
-            Frame::Bye => vec![],
+            Frame::Bye | Frame::Continue => vec![],
             Frame::Ack(seq) => seq.to_be_bytes().to_vec(),
             Frame::Deliver(line) => line.clone(),
             Frame::Notice(text) => text.as_bytes().to_vec(),
@@ -120,6 +122,7 @@ impl Frame {
             7 => Frame::Signal(u32_at(0)? as i32),
             8 => Frame::Exit(u32_at(0)? as i32),
             9 => Frame::Bye,
+            14 => Frame::Continue,
             10 => Frame::Ack(body.get(..8).map(|b| u64::from_be_bytes(b.try_into().expect("8 bytes"))).ok_or_else(bad)?),
             11 => Frame::Deliver(body.to_vec()),
             12 => Frame::Notice(String::from_utf8_lossy(body).into_owned()),
@@ -254,6 +257,10 @@ impl Link {
         self.out.lock().unwrap().conn = None;
     }
 
+    pub fn attached(&self) -> bool {
+        self.out.lock().unwrap().conn.is_some()
+    }
+
     pub fn received(&self) -> u64 {
         self.received.load(Ordering::SeqCst)
     }
@@ -342,6 +349,7 @@ mod tests {
             Frame::Close(4),
             Frame::Resize { rows: 40, cols: 120 },
             Frame::Signal(15),
+            Frame::Continue,
             Frame::Exit(-1),
             Frame::Bye,
             Frame::Ack(1 << 40),

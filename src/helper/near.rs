@@ -152,13 +152,14 @@ struct Kept {
     base: u64,
     data: Vec<u8>,
     attrs: FileAttributes,
+    refused: bool,
 }
 
 impl Kept {
     fn new(mode: u32) -> Kept {
         let now = unix_now();
         let attrs = FileAttributes { permissions: Some(0o100000 | (mode & 0o777)), atime: Some(now), mtime: Some(now), ..FileAttributes::default() };
-        Kept { base: 0, data: vec![], attrs }
+        Kept { base: 0, data: vec![], attrs, refused: false }
     }
 
     fn len(&self) -> u64 {
@@ -372,7 +373,7 @@ impl Near {
         for (path, data) in warm.contents {
             match cache.lookup(&path) {
                 Some(Some(attrs)) if writeback.is_some() && is_transcript(&path) => {
-                    kept.insert(path, Kept { base: 0, data, attrs });
+                    kept.insert(path, Kept { base: 0, data, attrs, refused: false });
                 }
                 _ => {
                     cache.contents.insert(path, Fresh::new(Bytes::from(data)));
@@ -668,7 +669,7 @@ impl Near {
                 if exclusive {
                     self.status(id, StatusCode::Failure);
                 } else if pflags.contains(OpenFlags::TRUNCATE) {
-                    self.kept.insert(path.clone(), Kept { base: 0, data: vec![], attrs: existing });
+                    self.kept.insert(path.clone(), Kept { base: 0, data: vec![], attrs: existing, refused: false });
                     self.open_kept_now(id, path, pflags, attrs);
                 } else {
                     let whole = self.whole.take_if(|whole| whole.value.path == path).filter(|whole| whole.get().is_some());
@@ -804,7 +805,7 @@ impl Near {
                 let handle = fetch.handle;
                 self.send_own(Then::Pass, |id| Packet::Close(Close { id, handle }));
                 if complete {
-                    self.kept.insert(fetch.path.clone(), Kept { base: fetch.base, data: fetch.data, attrs: fetch.attrs });
+                    self.kept.insert(fetch.path.clone(), Kept { base: fetch.base, data: fetch.data, attrs: fetch.attrs, refused: false });
                     self.open_kept_now(id, fetch.path, pflags, attrs);
                 } else {
                     self.write_through(id, fetch.path, &raw);
@@ -878,6 +879,17 @@ impl Near {
         self.act(id, handle, raw, act);
     }
 
+    fn used(&self, path: &str) -> bool {
+        self.local.values().any(|local| matches!(local, Local::Kept { path: kept, failed: None, .. } if kept == path))
+    }
+
+    fn closed(&mut self, path: &str) {
+        if self.kept.get(path).is_some_and(|kept| kept.refused) && !self.used(path) {
+            self.kept.remove(path);
+            self.forget(path);
+        }
+    }
+
     fn close(&mut self, id: u32, handle: String, raw: &Bytes) {
         if self.fetching(&handle) {
             self.end_fetch(false);
@@ -893,11 +905,15 @@ impl Near {
                         kept.touch();
                     }
                 }
+                self.closed(&path);
                 self.forward(None, raw, Then::Behind(handle));
                 return self.status(id, failed.unwrap_or(StatusCode::Ok));
             }
-            Some(Local::Kept { through: true, .. }) => {
-                self.forward(None, raw, Then::Pass);
+            Some(Local::Kept { path, through, .. }) => {
+                self.closed(&path);
+                if through {
+                    self.forward(None, raw, Then::Pass);
+                }
                 return self.status(id, StatusCode::Ok);
             }
             Some(_) => Act::Answer(StatusCode::Ok),
@@ -1095,13 +1111,14 @@ impl Near {
             Then::Opened { handle, path, writes } => {
                 if !is_ok(&packet) {
                     let code = status_of(&packet);
-                    let used = self.local.iter().any(|(other, local)| *other != handle && matches!(local, Local::Kept { path: kept, failed: None, .. } if *kept == path));
-                    if writes || !used {
-                        self.kept.remove(&path);
-                        self.forget(&path);
-                    }
                     if let Some(Local::Kept { failed, .. }) = self.local.get_mut(&handle) {
                         failed.get_or_insert(code);
+                    }
+                    if writes || !self.used(&path) {
+                        self.kept.remove(&path);
+                        self.forget(&path);
+                    } else if let Some(kept) = self.kept.get_mut(&path) {
+                        kept.refused = true;
                     }
                     if writes {
                         self.unsaved(code);
@@ -1480,6 +1497,14 @@ mod tests {
         rig.ask(|id| Packet::Lstat(Lstat { id, path: "/memory/s.jsonl".into() }));
         rig.settle().await;
         assert_eq!(code(rig.answer()), StatusCode::NoSuchFile);
+
+        let _open = opened(&mut rig, "/old.jsonl", APPEND).await;
+        std::fs::remove_file(root.join("old.jsonl")).unwrap();
+        std::fs::create_dir(root.join("old.jsonl")).unwrap();
+        opened(&mut rig, "/old.jsonl", APPEND).await;
+        let (_, sent) = rig.ask(|id| Packet::Lstat(Lstat { id, path: "/old.jsonl".into() }));
+        assert_eq!(sent, 1, "a refused open to write drops the copy though another handle is on it, and the laptop is asked");
+        rig.settle().await;
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1661,16 +1686,17 @@ mod tests {
         assert_eq!((code(rig.answer()), sent), (StatusCode::Ok, 1), "a handle that was open goes on writing behind");
         rig.ask(|id| Packet::Read(Read { id, handle: r.clone(), offset: laptop.len() as u64, len: 64 }));
         assert!(matches!(rig.answer(), Packet::Data(d) if d.data == line), "and one that was open goes on reading");
-        assert!(rig.near.warning.is_none(), "with no notice, since nothing was lost");
-        for handle in [w, r] {
-            rig.ask(|id| Packet::Close(Close { id, handle }));
-        }
+        assert!(rig.near.warning.is_none(), "with no notice");
+        rig.ask(|id| Packet::Close(Close { id, handle: w }));
+        rig.answers();
+        rig.ask(|id| Packet::Read(Read { id, handle: r.clone(), offset: laptop.len() as u64, len: 64 }));
+        assert!(matches!(rig.answer(), Packet::Data(d) if d.data == line), "also after the other one closed");
+        rig.ask(|id| Packet::Close(Close { id, handle: r }));
         rig.settle().await;
         rig.answers();
-        opened(&mut rig, "/past.jsonl", OpenFlags::READ).await;
         rig.ask(|id| Packet::Lstat(Lstat { id, path: "/past.jsonl".into() }));
         rig.settle().await;
-        assert_eq!(code(rig.answer()), StatusCode::NoSuchFile, "once no handle uses the copy, a refused open drops it and the laptop answers again");
+        assert_eq!(code(rig.answer()), StatusCode::NoSuchFile, "once those handles are closed the copy is gone and the laptop answers again");
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1987,7 +2013,7 @@ mod tests {
         let (base, root, mut server) = sessions("unlinked");
         let content = numbered(300_000);
         let other = content.replace('n', "m");
-        for (name, content) in [("a.jsonl", &content), ("b.jsonl", &content), ("c.jsonl", &content), ("d.jsonl", &content), ("new.jsonl", &other), ("newer.jsonl", &other)] {
+        for (name, content) in [("a.jsonl", &content), ("b.jsonl", &content), ("c.jsonl", &content), ("d.jsonl", &content), ("e.jsonl", &content), ("new.jsonl", &other), ("newer.jsonl", &other)] {
             std::fs::write(root.join(name), content).unwrap();
         }
         let warm = warm_of(&mut server);
@@ -2039,6 +2065,18 @@ mod tests {
         rig.ask(|id| Packet::Read(Read { id, handle: now, offset: 0, len: 16 }));
         rig.settle().await;
         assert!(matches!(rig.answer(), Packet::Data(d) if d.data == other.as_bytes()[..16]), "also when the rename was asked for before the open was answered");
+
+        let e = opened(&mut rig, "/e.jsonl", OpenFlags::READ).await;
+        rig.ask(|id| Packet::Rename(Rename { id, oldpath: "/missing.jsonl".into(), newpath: "/e.jsonl".into() }));
+        rig.settle().await;
+        assert_ne!(code(rig.answer()), StatusCode::Ok);
+        let (_, sent) = rig.ask(|id| Packet::Read(Read { id, handle: e, offset: 0, len: WHOLE_READ as u32 }));
+        assert_eq!(sent as u64, 1 + FETCH_WINDOW, "a reader whose path a request touched is still fetched");
+        rig.settle().await;
+        rig.answers();
+        let (_, sent) = rig.ask(|id| Packet::Open(Open { id, filename: "/e.jsonl".into(), pflags: OpenFlags::READ, attrs: FileAttributes::empty() }));
+        assert_eq!(sent, 1, "but what it fetched answers no later open");
+        rig.settle().await;
         std::fs::remove_dir_all(base).unwrap();
     }
 

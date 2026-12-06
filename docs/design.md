@@ -179,12 +179,13 @@ before running it.
 
 This machine's answers are only checked. A write it refuses fails claude's next write or close of
 that file, and an open to write that it refuses drops the copy, so this machine serves that
-transcript again. The notice goes to stderr at once or, on a terminal, at the end of the session,
-since claude's interface owns the terminal until then. While this machine is away, the near end
-keeps answering writes until 16 MB are waiting to leave; then claude's next requests wait too. At
-the end the session waits until this machine has confirmed the last write. A transcript being
-resumed (`--resume <id>`, or the latest with `--continue`) comes whole with the warm start, up to
-8 MB.
+transcript again. An open to read that it refuses fails the reads on that handle; the copy goes then
+if no other handle is on it, and otherwise once those are closed. The notice goes to stderr at once
+or, on a terminal, at the end of the session, since claude's interface owns the terminal until then.
+While this machine is away, the near end keeps answering writes until 16 MB are waiting to leave;
+then claude's next requests wait too. At the end the session waits until this machine has confirmed
+the last write. A transcript being resumed (`--resume <id>`, or the latest with `--continue`) comes
+whole with the warm start, up to 8 MB.
 
 Any other transcript claude reads from its start is fetched whole, up to 64 MB, once claude has read
 its first 512 KB. The near end reads it through the handle claude opened, 256 KB at a time with four
@@ -192,7 +193,7 @@ reads on the way, and answers that handle from what it fetched until claude clos
 requests go on meanwhile. One transcript is fetched at a time; claude closing the handle, or an open
 that needs a fetch of its own, ends the fetch, and the reads it held go to this machine. For 10
 seconds the fetched bytes also answer new opens to read that transcript, unless a request changed it
-or claude's reading of another transcript started a fetch in between.
+since claude opened it or claude's reading of another transcript started a fetch in between.
 
 When claude opens a transcript to write and the near end has no copy of it, the open waits while the
 near end asks this machine for the file's size and modification time. If the bytes fetched in the

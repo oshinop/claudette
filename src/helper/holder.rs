@@ -24,6 +24,14 @@ fn valid_file_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+const RUN_FILE_MODE: u32 = 0o600;
+
+async fn write_new_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(RUN_FILE_MODE).open(path).await?;
+    file.write_all(data).await?;
+    file.flush().await
+}
+
 pub async fn connect(run: &str, spawn: bool) -> i32 {
     let path = control_path(run);
     let mut conn = UnixStream::connect(&path).await;
@@ -209,12 +217,12 @@ impl Holder {
                     self.link.send(&Frame::Notice(format!("invalid run file name: {name}"))).await;
                 } else {
                     let path = PathBuf::from(format!("/tmp/claudette-{}.{}", self.run, name));
-                    if let Err(e) = tokio::fs::write(&path, data).await {
-                        self.link.send(&Frame::Notice(format!("could not write run file: {e}"))).await;
-                    } else {
-                        let mut files = self.files.lock().unwrap();
-                        if !files.contains(&path) {
-                            files.push(path);
+                    match write_new_private(&path, &data).await {
+                        Ok(()) => self.files.lock().unwrap().push(path),
+                        Err(e) => {
+                            self.started.store(true, Ordering::SeqCst);
+                            self.link.send(&Frame::Notice(format!("could not write the run file {}: {e}", path.display()))).await;
+                            self.link.send(&Frame::Exit(1)).await;
                         }
                     }
                 }
@@ -762,4 +770,31 @@ fn set_size(fd: &OwnedFd, rows: u16, cols: u16) {
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_run_file_is_private_and_never_written_over_or_through_what_is_already_there() {
+        let dir = std::env::temp_dir().join(format!("ct-run-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = dir.join("claudette-00000000000000ab.mcp.json");
+        write_new_private(&fresh, b"{}").await.unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"{}");
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let planted = dir.join("claudette-00000000000000ab.settings.json");
+        std::fs::write(&planted, "theirs").unwrap();
+        assert_eq!(write_new_private(&planted, b"ours").await.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&planted).unwrap(), b"theirs");
+
+        let (link, target) = (dir.join("claudette-00000000000000ab.warm"), dir.join("elsewhere"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(write_new_private(&link, b"ours").await.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!target.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

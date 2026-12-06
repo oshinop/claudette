@@ -47,7 +47,7 @@ Claude Code 自身的后台流量比 claudette 带来的开销更大。在可访
 | stream-json 会话：不调用工具的后续一轮 | 0.54 s | 0.55 s |
 | stream-json 会话：包含 3 次 Bash 调用的一轮 | 0.59 s | 2.19 s |
 | stream-json 会话：关闭 | 0.54 s | 1.30 s |
-| stream-json 会话恢复 10.9 MB 的会话记录：从启动到包含一次 Bash 调用的首轮返回结果 | | 22.2 s |
+| stream-json 会话恢复 10.9 MB 的会话记录：从启动到包含一次 Bash 调用的首轮返回结果 | | 22.6 s |
 | 界面：首屏 | 1.19 s | 1.83 s |
 | 界面：从按键到重绘 | 534 ms | 527 ms |
 

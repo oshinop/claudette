@@ -73,7 +73,7 @@ runs. Opening a command over the shared connection and seeing it exit takes two 
 | stream-json session: later turn without tools | 0.54 s | 0.55 s |
 | stream-json session: a turn with 3 Bash calls | 0.59 s | 2.19 s |
 | stream-json session: closing | 0.54 s | 1.30 s |
-| stream-json session resuming a 10.9 MB transcript: start to the result of a first turn with one Bash call | | 22.2 s |
+| stream-json session resuming a 10.9 MB transcript: start to the result of a first turn with one Bash call | | 22.6 s |
 | interface: first screen | 1.19 s | 1.83 s |
 | interface: keystroke to redraw | 534 ms | 527 ms |
 

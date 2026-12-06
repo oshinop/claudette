@@ -579,6 +579,7 @@ impl Client {
         if let Transport::Stdio { child, .. } = &self.transport {
             let _ = child.lock().await.kill().await;
         }
+        self.pending.lock().unwrap().clear();
     }
 }
 
@@ -636,11 +637,12 @@ pub struct Bridge {
     launch: Launch,
     notify: Mutex<Option<Notify>>,
     client: tokio::sync::Mutex<Option<Arc<Client>>>,
+    closed: CancellationToken,
 }
 
 impl Bridge {
     pub fn new(name: &str, config: Object, launch: Launch) -> Bridge {
-        Bridge { name: name.to_owned(), key: Value::Object(config.clone()).to_string(), config, launch, notify: Mutex::new(None), client: tokio::sync::Mutex::new(None) }
+        Bridge { name: name.to_owned(), key: Value::Object(config.clone()).to_string(), config, launch, notify: Mutex::new(None), client: tokio::sync::Mutex::new(None), closed: CancellationToken::new() }
     }
 
     pub fn set_notify(&self, notify: Notify) {
@@ -660,7 +662,11 @@ impl Bridge {
                 notify(message);
             }
         });
-        let client = Client::connect(&self.name, &self.config, &self.launch, notify).await?;
+        let client = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return Err("closed before it connected".into()),
+            client = Client::connect(&self.name, &self.config, &self.launch, notify) => client?,
+        };
         *slot = Some(client.clone());
         Ok(client)
     }
@@ -710,14 +716,14 @@ impl Bridge {
             };
             match refresh {
                 Ok(retry) if retry || (method == "tools/call" && self.config.contains_key("headersHelper")) => {
-                    self.close().await;
+                    self.reset().await;
                     outcome = self.call(method, &params, cancel).await;
                 }
                 Err(error) => outcome = Err(error),
                 Ok(_) => {}
             }
         } else if method == "tools/call" && outcome.as_ref().is_err_and(Failure::unauthorized) && self.config.contains_key("headersHelper") {
-            self.close().await;
+            self.reset().await;
             outcome = self.call(method, &params, cancel).await;
         }
         if matches!(outcome, Err(Failure::Status(401, _))) && oauth::supports(&self.config) {
@@ -730,10 +736,15 @@ impl Bridge {
         })
     }
 
-    pub async fn close(&self) {
+    async fn reset(&self) {
         if let Some(client) = self.client.lock().await.take() {
             client.close().await;
         }
+    }
+
+    pub async fn close(&self) {
+        self.closed.cancel();
+        self.reset().await;
     }
 }
 
@@ -780,5 +791,42 @@ data: {"method":"notifications/message"}
         for name in ["PATH", "HOME", "GIT_CONFIG_KEY_0", "LANG"] {
             assert!(!is_credential(name), "{name}");
         }
+    }
+
+    fn bridge(command: &str, args: &[&str]) -> Arc<Bridge> {
+        let config = json!({ "type": "stdio", "command": command, "args": args }).as_object().unwrap().clone();
+        Arc::new(Bridge::new("fake", config, Launch::new(&std::env::temp_dir(), &[], Source::Caller)))
+    }
+
+    fn ask(bridge: &Arc<Bridge>, method: &str) -> JoinHandle<Option<Value>> {
+        let (bridge, message) = (bridge.clone(), json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": { "name": "x" } }));
+        tokio::spawn(async move { bridge.handle(message.as_object().unwrap(), &CancellationToken::new()).await })
+    }
+
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn closing_does_not_wait_for_a_server_that_is_still_connecting() {
+        let bridge = bridge("sleep", &["60"]);
+        let connecting = ask(&bridge, "initialize");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(PROMPT, bridge.close()).await.expect("close came back");
+        let answer = tokio::time::timeout(PROMPT, connecting).await.expect("the call was answered").unwrap().unwrap();
+        assert!(answer["error"]["message"].as_str().unwrap().contains("closed before it connected"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_call_in_flight_is_answered_when_its_bridge_closes() {
+        let script = std::env::temp_dir().join(format!("ct-bridge-silent-{}.sh", std::process::id()));
+        std::fs::write(&script, "read -r line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}'\nexec sleep 60\n").unwrap();
+        let bridge = bridge("sh", &[&script.to_string_lossy()]);
+        let call = ask(&bridge, "tools/call");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(bridge.client.lock().await.is_some(), "the server connected");
+        assert!(!call.is_finished());
+        bridge.close().await;
+        let answer = tokio::time::timeout(PROMPT, call).await.expect("the call was answered").unwrap().unwrap();
+        assert!(answer["error"]["message"].as_str().unwrap().contains("the server closed the connection"), "{answer}");
+        std::fs::remove_file(script).unwrap();
     }
 }

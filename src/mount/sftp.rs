@@ -5,8 +5,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode};
+use russh_sftp::protocol::{Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::visible::Visibility;
 use crate::plugins::{self, Plugin};
@@ -922,6 +923,7 @@ enum SessionOpen {
 }
 
 pub const OPEN_AS: &str = "open-as@claudette";
+pub const DIGEST: &str = "sha256@claudette";
 
 #[derive(Serialize, Deserialize)]
 pub struct OpenAs {
@@ -951,7 +953,7 @@ impl LineWriter {
             self.flush(paths, file, true)?;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(data)?;
-            self.next = offset + data.len() as u64;
+            self.next = self.next.max(offset + data.len() as u64);
             Ok(())
         }
     }
@@ -1098,6 +1100,18 @@ impl russh_sftp::server::Handler for Sessions {
     }
 
     async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, Self::Error> {
+        if request == DIGEST {
+            let Some(SessionOpen::File { file, .. }) = String::from_utf8(data).ok().and_then(|handle| self.handles.get_mut(&handle)) else { return Err(StatusCode::Failure) };
+            file.seek(SeekFrom::Start(0)).map_err(|e| io_status(&e))?;
+            let mut digest = Sha256::new();
+            let mut part = vec![0u8; 1 << 16];
+            loop {
+                match file.read(&mut part).map_err(|e| io_status(&e))? {
+                    0 => return Ok(Packet::ExtendedReply(ExtendedReply { id, data: digest.finalize().to_vec() })),
+                    read => digest.update(&part[..read]),
+                }
+            }
+        }
         if request != OPEN_AS {
             return Err(StatusCode::OpUnsupported);
         }

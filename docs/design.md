@@ -177,8 +177,8 @@ order, on a handle the near end chose. So once the near end has a transcript's c
 waits on this machine to open it, and a hook here that reads the transcript finds what claude wrote
 before running it.
 
-This machine's answers are only checked. A write it refuses fails claude's next write or close of
-that file, and an open to write that it refuses drops the copy, so this machine serves that
+This machine's answers are only checked. A write, or an open to write, that it refuses fails
+claude's next write or close of that file and drops the copy, so this machine serves that
 transcript again. An open to read that it refuses fails the reads on that handle; the copy goes then
 if no other handle is on it, and otherwise once those are closed. The notice goes to stderr at once
 or, on a terminal, at the end of the session, since claude's interface owns the terminal until then.
@@ -196,13 +196,13 @@ seconds the fetched bytes also answer new opens to read that transcript, unless 
 since claude opened it or claude's reading of another transcript started a fetch in between.
 
 When claude opens a transcript to write and the near end has no copy of it, the open waits while the
-near end asks this machine for the file's size and modification time. If the bytes fetched in the
-last 10 seconds have that size and time, they become the copy, up to the 64 MB they can be.
-Otherwise a transcript of up to 8 MB is fetched then. Of a larger one opened to append, only the
-last megabyte is kept: appends and reads of the end are answered on the remote machine, reads of
-what comes before go to this machine, and every write is still sent behind. A larger one opened to
-write without appending is written through, a round trip per write. A copy stays in the near end's
-memory until the session ends.
+near end asks this machine for the file's size and, when it fetched the transcript in the last 10
+seconds, for a SHA-256 of its content. If the fetched bytes have that hash, they become the copy, up
+to the 64 MB they can be. Otherwise a transcript of up to 8 MB is fetched then. Of a larger one
+opened to append, only the last megabyte is kept: appends and reads of the end are answered on the
+remote machine, reads of what comes before go to this machine, and every write is still sent
+behind. A larger one opened to write without appending is written through, a round trip per write.
+A copy stays in the near end's memory until the session ends.
 
 A host with its own session store (`--session-mirror`) still gets claude's mirror frames, with the
 paths its store expects.

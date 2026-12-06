@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::files::{PRIVATE, replace};
 use crate::json::Object;
 use crate::settings::{Callbacks, user_dir, user_part};
 
@@ -35,17 +36,6 @@ fn parse(bytes: &[u8]) -> Option<Object> {
         Ok(Value::Object(o)) => Some(o),
         _ => None,
     }
-}
-
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mode = std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
-    let tmp = dir.join(format!(".{}.claudette.{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    std::fs::rename(&tmp, path)
 }
 
 pub fn apply_change(mut current: Object, base: &Object, written: &Object) -> Object {
@@ -150,18 +140,22 @@ impl UserConfig {
         }
         let path = self.dir.join(name);
         match name {
-            "keybindings.json" => replace(&path, bytes),
+            "keybindings.json" => replace(&path, bytes, PRIVATE),
             "settings.json" => {
-                let restored = self.callbacks.restore(bytes);
+                let not_json = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} is not a JSON object"));
                 let mut base = self.base.lock().unwrap();
-                let (Some(written), Some(current)) = (parse(&restored), std::fs::read(&path).ok().map_or(Some(Object::new()), |b| parse(&b))) else {
-                    return replace(&path, &restored);
+                let written = parse(&self.callbacks.restore(bytes)).ok_or_else(|| not_json("what the session wrote".into()))?;
+                let current = match std::fs::read(&path) {
+                    Ok(bytes) => parse(&bytes).ok_or_else(|| not_json(path.display().to_string()))?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Object::new(),
+                    Err(e) => return Err(e),
                 };
                 let next = apply_change(current, base.as_ref().unwrap_or(&Object::new()), &written);
-                *base = Some(written);
                 let mut out = serde_json::to_vec_pretty(&next).unwrap_or_default();
                 out.push(b'\n');
-                replace(&path, &out)
+                replace(&path, &out, PRIVATE)?;
+                *base = Some(written);
+                Ok(())
             }
             _ => Err(std::io::Error::other(format!("not a configuration file: {name}"))),
         }
@@ -204,6 +198,26 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap()["env"]["KEEP"], "2");
         uc.save("keybindings.json", 2, b"{\"bindings\":[]}").unwrap();
         assert_eq!(std::fs::read(dir.join("keybindings.json")).unwrap(), b"{\"bindings\":[]}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_that_does_not_parse_is_left_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("ct-userconfig-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"apiKeyHelper":"/bin/key","env":{"KEEP":"1"}}"#).unwrap();
+        let uc = UserConfig::in_dir(Arc::new(Callbacks::new(&dir)), dir.clone());
+        let given = String::from_utf8(uc.settings().unwrap()).unwrap();
+        let broken = r#"{"apiKeyHelper":"/bin/key","env":{"KEEP":"1"},}"#;
+        std::fs::write(dir.join("settings.json"), broken).unwrap();
+        let saved = given.replace("\"KEEP\": \"1\"", "\"KEEP\": \"2\"");
+        assert_eq!(uc.save("settings.json", 1, saved.as_bytes()).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), broken);
+
+        std::fs::write(dir.join("settings.json"), r#"{"apiKeyHelper":"/bin/key","env":{"KEEP":"1"}}"#).unwrap();
+        uc.save("settings.json", 2, saved.as_bytes()).unwrap();
+        let after: Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(after, json!({ "apiKeyHelper": "/bin/key", "env": { "KEEP": "2" } }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

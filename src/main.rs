@@ -3,6 +3,7 @@ mod clipboard;
 mod commands;
 mod config;
 mod direct;
+mod files;
 mod helper;
 mod json;
 mod link;

@@ -335,7 +335,7 @@ impl russh_sftp::server::Handler for Store {
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
         if let Some(Open::Record { real, data, written: true }) = self.handles.remove(&handle) {
-            std::fs::write(&real, self.stage.translate(&data, true)).map_err(|e| io_status(&e))?;
+            crate::files::replace(&real, &self.stage.translate(&data, true), crate::files::SHARED).map_err(|e| io_status(&e))?;
         }
         Ok(ok(id))
     }
@@ -421,7 +421,7 @@ impl russh_sftp::server::Handler for Store {
         let to = self.writable(&newpath, false).and_then(|to| if to.is_symlink() && to.starts_with(&self.stage.dir) { self.writable(&newpath, true) } else { Ok(to) })?;
         if self.is_record(&to) {
             let written = std::fs::read(&from).map_err(|e| io_status(&e))?;
-            std::fs::write(&to, self.stage.translate(&written, true)).map_err(|e| io_status(&e))?;
+            crate::files::replace(&to, &self.stage.translate(&written, true), crate::files::SHARED).map_err(|e| io_status(&e))?;
             std::fs::remove_file(&from).map_err(|e| io_status(&e))?;
             return Ok(ok(id));
         }

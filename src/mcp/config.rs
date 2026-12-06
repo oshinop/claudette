@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::args::ParsedArgs;
 use crate::config::{home, claudette_dir};
+use crate::files::{Lock, PRIVATE, SHARED, replace};
 use crate::json::Object;
 use crate::mcp::{LocalServer, Source};
 use crate::log::warn;
@@ -238,12 +239,10 @@ fn read_for_change(path: &Path) -> anyhow::Result<Object> {
 }
 
 fn write_pretty(path: &Path, value: &Object) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
-    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+    let mode_when_new = if path == claude_file() { PRIVATE } else { SHARED };
+    replace(path, text.as_bytes(), mode_when_new).with_context(|| format!("writing {}", path.display()))
 }
 
 fn scope_file(cwd: &Path, scope: Scope, place: Place) -> PathBuf {
@@ -273,11 +272,13 @@ pub fn add(cwd: &Path, scope: Scope, name: &str, mut config: Object, place: Plac
         config.insert("runOn".into(), json!("remote"));
     }
     let file = scope_file(cwd, scope, place);
+    let _lock = Lock::take(&file)?;
     let mut root = read_for_change(&file)?;
     scope_servers(&mut root, scope, cwd).insert(name.to_owned(), Value::Object(config));
     write_pretty(&file, &root)?;
     if scope == Scope::Project {
         let local = cwd.join(".claude").join("settings.local.json");
+        let _lock = Lock::take(&local)?;
         let mut settings = read_for_change(&local)?;
         if let Value::Array(list) = settings.entry("enabledMcpjsonServers").or_insert_with(|| json!([]))
             && !list.iter().any(|v| v == name)
@@ -314,6 +315,7 @@ pub fn remove(cwd: &Path, scope: Option<Scope>, name: &str) -> anyhow::Result<Re
     };
     let Some(first) = files.first().cloned() else { return Ok(Removal::Missing) };
     for file in files {
+        let _lock = Lock::take(&file)?;
         let mut root = read_for_change(&file)?;
         let removed = scope_servers(&mut root, scope, cwd).remove(name);
         if let Some(mut removed) = removed
@@ -333,13 +335,16 @@ const CHOICES: [&str; 3] = ["enabledMcpjsonServers", "disabledMcpjsonServers", "
 
 pub fn reset_choices(cwd: &Path) -> anyhow::Result<()> {
     let file = claude_file();
+    let lock = Lock::take(&file)?;
     let mut root = read_for_change(&file)?;
     if let Some(Value::Object(entry)) = root.get_mut("projects").and_then(|p| p.get_mut(project_key(cwd)))
         && CHOICES.map(|key| entry.remove(key).is_some()).contains(&true)
     {
         write_pretty(&file, &root)?;
     }
+    drop(lock);
     let local = cwd.join(".claude").join("settings.local.json");
+    let _lock = Lock::take(&local)?;
     let mut settings = read_for_change(&local)?;
     if CHOICES.map(|key| settings.remove(key).is_some()).contains(&true) {
         write_pretty(&local, &settings)?;
@@ -394,6 +399,31 @@ mod tests {
         assert!(servers(&dir, true).iter().any(|s| s.name == "p" && s.approval == Approval::Approved));
         assert!(add(&dir, Scope::Project, "q", Object::new(), Place::Remote).is_err());
         assert!(matches!(remove(&dir, Some(Scope::Project), "p").unwrap(), Removal::Removed(Scope::Project, _)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn servers_added_at_the_same_moment_all_land() {
+        let dir = std::env::temp_dir().join(format!("ct-mcp-together-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = (0..8).flat_map(|worker| (0..5).map(move |n| format!("s{worker}-{n}"))).collect();
+        std::thread::scope(|scope| {
+            for mine in names.chunks(5) {
+                let dir = &dir;
+                scope.spawn(move || {
+                    for name in mine {
+                        add(dir, Scope::Project, name, json!({ "command": "x" }).as_object().unwrap().clone(), Place::Here).unwrap();
+                    }
+                });
+            }
+        });
+        let saved = read_object(&dir.join(".mcp.json"));
+        let approved = read_object(&dir.join(".claude/settings.local.json"));
+        for name in &names {
+            assert!(saved["mcpServers"].get(name).is_some(), "{name} is missing from .mcp.json");
+            assert!(approved["enabledMcpjsonServers"].as_array().unwrap().contains(&json!(name)), "{name} is not approved");
+        }
+        assert!(!dir.join(".mcp.json.lock").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

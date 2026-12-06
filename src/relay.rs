@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::{BoxFuture, Shared};
@@ -91,6 +91,7 @@ pub struct Relay {
     to_claude: UnboundedSender<String>,
     to_host: HostOut,
     turn: Arc<tokio::sync::watch::Sender<Turn>>,
+    initialized: AtomicBool,
 }
 
 fn starts_turn(line: &str) -> bool {
@@ -155,6 +156,7 @@ impl Relay {
             to_claude,
             to_host,
             turn,
+            initialized: AtomicBool::new(false),
             ws,
             config_server_configs,
             remote_servers: session.remote_servers.iter().filter(|(name, _)| *name != SERVER).map(|(n, c)| (n.clone(), c.clone())).collect(),
@@ -211,6 +213,12 @@ impl Relay {
             if starts_turn(&line) {
                 crate::peers::set_status(crate::peers::Status::Working);
                 self.turn.send_modify(|turn| turn.running = true);
+                if !self.initialized.swap(true, Ordering::SeqCst) {
+                    let mut request = Object::new();
+                    request.insert("subtype".into(), json!("initialize"));
+                    self.rewrite_initialize(&mut request).await;
+                    self.send_claude(json!({ "type": "control_request", "request_id": format!("{OWN_REQUEST}initialize"), "request": request }).to_string());
+                }
             }
             return self.send_claude(line);
         }
@@ -220,7 +228,10 @@ impl Relay {
             && let Some(request) = frame.get_mut("request").and_then(Value::as_object_mut)
         {
             match str_field(request, "subtype") {
-                Some("initialize") => self.rewrite_initialize(request).await,
+                Some("initialize") => {
+                    self.initialized.store(true, Ordering::SeqCst);
+                    self.rewrite_initialize(request).await
+                }
                 Some("mcp_set_servers") => self.rewrite_set_servers(request).await,
                 subtype => {
                     if subtype == Some("set_permission_mode")
@@ -638,6 +649,30 @@ mod tests {
         assert_eq!(req["toolAliases"]["Bash"], "mcp__host__sh");
         assert_eq!(req["excludeDynamicSections"], true);
         assert_eq!(req["appendSystemPrompt"], "HOST\n\nLOCAL-ENV");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_initializes_still_gets_the_local_tools_once() {
+        let user = || json!({ "type": "user", "message": { "role": "user", "content": "hi" } });
+        let mut s = Setup::new(&[]);
+        s.from_host(user()).await;
+        let sent = s.to_claude();
+        assert_eq!(sent.len(), 2);
+        assert_eq!((&sent[0]["type"], &sent[0]["request"]["subtype"]), (&json!("control_request"), &json!("initialize")));
+        assert_eq!(sent[0]["request"]["sdkMcpServers"], json!(["cc"]));
+        assert_eq!(sent[0]["request"]["toolAliases"]["Bash"], "mcp__cc__Bash");
+        assert_eq!(sent[0]["request"]["appendSystemPrompt"], "LOCAL-ENV");
+        assert_eq!(sent[1], user());
+        s.from_claude(json!({ "type": "control_response", "response": { "subtype": "success", "request_id": sent[0]["request_id"], "response": { "commands": [] } } })).await;
+        assert_eq!(s.to_host(), Vec::<Value>::new());
+        s.from_host(user()).await;
+        assert_eq!(s.to_claude(), [user()]);
+
+        let mut s = Setup::new(&[]);
+        s.from_host(json!({ "type": "control_request", "request_id": "i1", "request": { "subtype": "initialize" } })).await;
+        s.from_host(user()).await;
+        let sent = s.to_claude();
+        assert_eq!((sent.len(), &sent[0]["request_id"], &sent[1]), (2, &json!("i1"), &user()));
     }
 
     #[tokio::test]

@@ -205,7 +205,7 @@ sequenceDiagram
   Claudette->>Host: 使用内置 tool 名和本地机器路径的事件
 ```
 
-远程 claude 运行时关闭其内置文件和 shell tool。claudette 提供名称和输入相同的本地版本，作为名为 `cc` 的 MCP server，由自身通过控制通道提供服务。服务器握手随 `initialize` 一起发出，claude 无需等待握手。
+远程 claude 运行时关闭其内置文件和 shell tool。claudette 提供名称和输入相同的本地版本，作为名为 `cc` 的 MCP server，由自身通过控制通道提供服务。服务器握手随 `initialize` 一起发出，claude 无需等待握手。如果宿主在第一条消息之前没有发送 `initialize`，claudette 会代为发送自己的 `initialize`。
 
 宿主绝不会看到 `mcp__cc__` 名称或远程目录。tool call 显示为 `Read`、`Edit` 和 `Bash`，使用本机路径；权限请求也以相同名称传给宿主。在 acceptEdits 模式下，工作目录内的编辑会按 Claude Code 批准自身 tool 的方式获批。已批准的命令前缀，例如 `npm test:*`，会覆盖后续命令，但绝不覆盖使用 `;`、`&&`、`|` 或 `$(…)` 的复合命令；保存到项目设置后，它在之后的会话中也有效。
 

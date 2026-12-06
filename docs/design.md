@@ -481,6 +481,7 @@ sequenceDiagram
 The remote claude runs with its built-in file and shell tools turned off. claudette offers local
 versions with the same names and inputs as an MCP server called `cc`, which it serves itself over the
 control channel. The server's handshake goes out with `initialize`, so claude does not wait for it.
+A host that sends no `initialize` before its first message gets claudette's own in its place.
 
 The host never sees the `mcp__cc__` names or the remote folder. Tool calls show up as `Read`, `Edit`
 and `Bash` with local paths, and permission requests reach the host under the same names. In

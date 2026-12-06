@@ -156,7 +156,7 @@ fn with_setup(check: &str, script: &Script, run: &str) -> String {
         return format!("{REMOTE_PATH}\n{check}\nset --\n{setup}\nexec \"$@\" {run}");
     }
     let traps = format!("trap {} EXIT\ntrap 'exit 129' HUP\ntrap 'exit 130' INT\ntrap 'exit 143' TERM", shell_quote(&script.cleanup));
-    format!("{REMOTE_PATH}\n{check}\n{traps}\nset --\n{setup}\n\"$@\" {run}")
+    format!("{REMOTE_PATH}\n{check}\n{traps}\nset --\n{setup}\n{} \"$@\" {run}", crate::helper::outlive_prefix())
 }
 
 pub fn ssh_argv(config: &Config, command: &str, tty: bool) -> Vec<String> {
@@ -237,6 +237,22 @@ pub(crate) mod tests {
         let (code, _) = run_sh(&claude_command(&config(fake.to_str().unwrap(), &["ssh"]), &script, &[]), &home);
         assert_eq!(code, 7);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_session_with_cleanup_runs_claude_under_the_helper_and_keeps_its_status() {
+        let home = tempdir();
+        let (fake, helper, seen) = (home.join("fake-claude"), home.join("helper"), home.join("seen"));
+        std::fs::write(&fake, "#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::write(&helper, format!("#!/bin/sh\necho \"$1 $2\" >{}\nshift 2\n\"$@\"\n", shell_quote(seen.to_str().unwrap()))).unwrap();
+        for file in [&fake, &helper] {
+            std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let script = Script { setup: String::new(), cleanup: "true".into(), ..Script::default() };
+        let command = claude_command(&config(fake.to_str().unwrap(), &["ssh"]), &script, &["an arg".into()]);
+        let out = std::process::Command::new("sh").arg("-c").arg(command).env_clear().env("HOME", &home).env("PATH", std::env::var("PATH").unwrap_or_default()).env(crate::helper::HELPER_ENV, &helper).output().unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(std::fs::read_to_string(seen).unwrap(), "__helper run\n");
     }
 
     #[test]

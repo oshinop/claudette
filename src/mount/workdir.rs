@@ -256,7 +256,7 @@ fn watch_line(points: &[&str], ended: &str) -> String {
         .collect();
     let all: String = (0..points.len()).map(|i| format!("$P{i}")).collect();
     format!(
-        "( {servers}trap 'kill $S 2>/dev/null; [ -e \"$T.ending\" ] || {{ {abandoned}}}; exit 0' TERM HUP; ended() {{ kill -0 \"$1\" 2>/dev/null || return 0; for n in $2; do kill -0 \"$n\" 2>/dev/null || return 0; done; return 1; }}; while :; do sleep {interval} & S=$!; wait $S; {checks}[ -n \"{all}\" ] || exit 0; done ) >/dev/null & WATCH=$!",
+        "( {servers}trap 'kill $S 2>/dev/null; [ -e \"$T.ending\" ] || {{ {abandoned}}}; exit 0' TERM HUP; ended() {{ kill -0 \"$1\" 2>/dev/null || return 0; for n in $2; do kill -0 \"$n\" 2>/dev/null || return 0; done; return 1; }}; while :; do sleep {interval} & S=$!; wait $S 2>/dev/null; {checks}[ -n \"{all}\" ] || exit 0; done ) >/dev/null & WATCH=$!",
         interval = seconds(MOUNT_CHECK_INTERVAL)
     )
 }
@@ -426,7 +426,7 @@ mod tests {
             ("fusermount3", format!("echo \"$@\" >>{}", q(&log))),
             ("sshfs", format!("sleep 60 &\necho $! >{}\nmkdir \"$5/project\"\nsleep 60", q(&server))),
             ("mount", "for d in \"$(cd /tmp && pwd -P)\"/claudette-*.store; do [ -d \"$d/project\" ] && echo \"x on $d (fake)\"; done; true".to_owned()),
-            ("helper", "exec cat >/dev/null 2>/dev/null".to_owned()),
+            ("helper", "if [ \"$2\" = run ]; then shift 2; exec \"$@\"; fi\nexec cat >/dev/null 2>/dev/null".to_owned()),
             ("claude", format!("sleep 0.5\nkill $(cat {})\ni=0; until grep -q store {} 2>/dev/null; do i=$((i+1)); [ $i -gt 100 ] && exit 9; sleep 0.05; done", q(&server), q(&log))),
         ];
         for (name, body) in tools {

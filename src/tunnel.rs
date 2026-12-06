@@ -372,7 +372,13 @@ impl Connection {
         loop {
             let argv = bridge_argv(config, &connect_script(builds, run, first), !first);
             trace("spawn", &json!({ "bridge": argv }).to_string());
-            let mut child = Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            let may_ask_on_the_terminal = first && crate::run::is_tty();
+            if !may_ask_on_the_terminal {
+                command.process_group(0);
+            }
+            let mut child = command.spawn()?;
             let errors = child.stderr.take().map(|stderr| {
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
@@ -592,6 +598,21 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
         let line = String::from_utf8(out.stdout).unwrap();
         assert_eq!(line.trim().strip_prefix(MISSING).map(str::trim), Some(platform()));
+    }
+
+    #[tokio::test]
+    async fn a_reconnecting_ssh_is_outside_the_process_group_an_interrupt_reaches() {
+        let dir = std::env::temp_dir().join(format!("ct-tunnel-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello"), Frame::Hello(json!({ "protocol": PROTOCOL, "received": 0 })).encode(0)).unwrap();
+        let script = dir.join("ssh.sh");
+        std::fs::write(&script, format!("cd \"$(dirname \"$0\")\" && ps -o pgid= -p $$ > group\nprintf '{READY}\\n'\ncat hello\nexec sleep 60\n")).unwrap();
+        let config = crate::ssh::tests::config("claude", &["/bin/sh", &script.to_string_lossy()]);
+        let connection = Connection::open(&config, &[], "00000000000000ab", false, &Link::default()).await.unwrap();
+        let group: u32 = std::fs::read_to_string(dir.join("group")).unwrap().trim().parse().unwrap();
+        assert_eq!(Some(group), connection.child.id());
+        assert_ne!(group, nix::unistd::getpgrp().as_raw() as u32);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

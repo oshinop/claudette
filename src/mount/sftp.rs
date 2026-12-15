@@ -587,6 +587,11 @@ impl UserContent {
 impl russh_sftp::server::Handler for UserContent {
     type Error = StatusCode;
 
+    async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, Self::Error> {
+        let data = super::warm::refresh(self, &request, &data, Self::warm_files)?;
+        Ok(Packet::ExtendedReply(ExtendedReply { id, data }))
+    }
+
     fn unimplemented(&self) -> Self::Error {
         StatusCode::PermissionDenied
     }
@@ -776,6 +781,11 @@ impl Plugins {
 
 impl russh_sftp::server::Handler for Plugins {
     type Error = StatusCode;
+
+    async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, Self::Error> {
+        let data = super::warm::refresh(self, &request, &data, |_| vec![])?;
+        Ok(Packet::ExtendedReply(ExtendedReply { id, data }))
+    }
 
     fn unimplemented(&self) -> Self::Error {
         StatusCode::PermissionDenied
@@ -1224,6 +1234,26 @@ impl russh_sftp::server::Handler for Sessions {
 mod tests {
     use super::*;
     use russh_sftp::server::Handler;
+
+    #[tokio::test]
+    async fn a_refresh_only_returns_the_plugins_visible_files_and_rejects_bad_digests() {
+        use crate::mount::warm::{MAX_DIGESTS, REFRESH, Warm};
+
+        let dir = std::env::temp_dir().join(format!("ct-refresh-plugin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("info.md"), "visible").unwrap();
+        std::fs::write(dir.join(plugins::MCP_FILE), "private").unwrap();
+        let plugin = Plugin { id: "demo".into(), name: "demo".into(), root: dir.canonicalize().unwrap(), data: dir.join("data"), options: vec![] };
+        let mut server = Plugins::new(Arc::new(vec![plugin]), Arc::new(Callbacks::new(&dir)));
+        for size in [31, (MAX_DIGESTS + 1) * 32] {
+            assert!(matches!(server.extended(1, REFRESH.into(), vec![0; size]).await, Err(StatusCode::BadMessage)));
+        }
+        let Packet::ExtendedReply(reply) = server.extended(2, REFRESH.into(), vec![0; MAX_DIGESTS * 32]).await.unwrap() else { panic!() };
+        let warm = Warm::decode(&reply.data).unwrap();
+        assert_eq!(warm.contents, vec![("/demo/info.md".to_owned(), b"visible".to_vec())]);
+        assert!(warm.listings.iter().all(|(_, files)| files.iter().all(|file| file.filename != plugins::MCP_FILE)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn project() -> (PathBuf, Project) {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use crate::mount::sftp::{DIGEST, LineWriter, OPEN_AS, OpenAs, next_batch};
-use crate::mount::warm::Warm;
+use crate::mount::warm::{self, Warm};
 use crate::mount::workdir::PathMap;
 
 const TTL: Duration = Duration::from_secs(10);
@@ -109,6 +109,28 @@ struct Cache {
 }
 
 impl Cache {
+    fn load(warm: Warm, writeback: bool) -> (Self, HashMap<String, Kept>) {
+        let mut cache = Cache::default();
+        for (path, attrs) in warm.attrs {
+            cache.attrs.insert(path, Fresh::new(attrs));
+        }
+        for (path, files) in warm.listings {
+            cache.listings.insert(path, Fresh::new(files));
+        }
+        let mut kept = HashMap::new();
+        for (path, data) in warm.contents {
+            match cache.lookup(&path) {
+                Some(Some(attrs)) if writeback && is_transcript(&path) => {
+                    kept.insert(path, Kept { base: 0, data, attrs, refused: false });
+                }
+                _ => {
+                    cache.contents.insert(path, Fresh::new(Bytes::from(data)));
+                }
+            }
+        }
+        (cache, kept)
+    }
+
     fn lookup(&self, path: &str) -> Option<Option<FileAttributes>> {
         if let Some(attrs) = self.attrs.get(path).and_then(Fresh::get) {
             return Some(attrs.clone());
@@ -269,6 +291,7 @@ enum KeptChange {
 }
 
 enum Then {
+    Refresh(Bytes),
     Pass,
     Lstat(String),
     OpenDir(String),
@@ -340,6 +363,8 @@ struct Queue {
 }
 
 struct Near {
+    refresh_due: Option<Instant>,
+    refreshing: bool,
     writeback: Option<PathMap>,
     cache: Cache,
     kept: HashMap<String, Kept>,
@@ -361,26 +386,10 @@ struct Near {
 }
 
 impl Near {
-    fn new(warm: Warm, writeback: bool, to_client: mpsc::UnboundedSender<Bytes>, to_server: mpsc::UnboundedSender<Bytes>, queue: Arc<Queue>) -> Near {
+    fn new(mut warm: Warm, writeback: bool, to_client: mpsc::UnboundedSender<Bytes>, to_server: mpsc::UnboundedSender<Bytes>, queue: Arc<Queue>) -> Near {
         let writeback = if writeback { warm.paths.as_ref().map(PathMap::from_parts) } else { None };
-        let mut cache = Cache::default();
-        for (path, attrs) in warm.attrs {
-            cache.attrs.insert(path, Fresh::new(attrs));
-        }
-        for (path, files) in warm.listings {
-            cache.listings.insert(path, Fresh::new(files));
-        }
-        let mut kept = HashMap::new();
-        for (path, data) in warm.contents {
-            match cache.lookup(&path) {
-                Some(Some(attrs)) if writeback.is_some() && is_transcript(&path) => {
-                    kept.insert(path, Kept { base: 0, data, attrs, refused: false });
-                }
-                _ => {
-                    cache.contents.insert(path, Fresh::new(Bytes::from(data)));
-                }
-            }
-        }
+        let version = warm.version.take();
+        let (cache, kept) = Cache::load(warm, writeback.is_some());
         let near = Near {
             writeback,
             cache,
@@ -392,7 +401,9 @@ impl Near {
             next_id: 0,
             next_handle: 0,
             epoch: 0,
-            version: warm.version,
+            version,
+            refresh_due: None,
+            refreshing: false,
             client_waits: false,
             fetch: None,
             whole: None,
@@ -511,6 +522,14 @@ impl Near {
             return;
         }
         let Some(packet) = packet else { return self.unknown(&raw) };
+        if self.refresh_due.is_some_and(|when| Instant::now() >= when)
+            && matches!(&packet, Packet::Lstat(_) | Packet::Stat(_) | Packet::OpenDir(_) | Packet::Open(_))
+        {
+            let data = self.cache.contents.iter().take(warm::MAX_DIGESTS).flat_map(|(path, entry)| warm::fingerprint(path, &entry.value)).collect();
+            self.refreshing = true;
+            self.send_own(Then::Refresh(raw), |id| Packet::Extended(Extended { id, request: warm::REFRESH.into(), data }));
+            return;
+        }
         match packet {
             Packet::Init(_) => self.init(),
             Packet::Lstat(r) => self.lstat(r.id, norm(&r.path), &raw),
@@ -1072,6 +1091,18 @@ impl Near {
         let packet = Packet::try_from(&mut raw.clone()).ok();
         let current = pending.epoch == self.epoch;
         match pending.then {
+            Then::Refresh(held) => {
+                let fresh = match &packet {
+                    Some(Packet::ExtendedReply(reply)) if current => Warm::decode_with(&reply.data, |path| self.cache.contents.get(path).map(|entry| &entry.value[..])),
+                    _ => None,
+                };
+                self.refreshing = false;
+                self.refresh_due = (!matches!(status_of(&packet), StatusCode::OpUnsupported | StatusCode::PermissionDenied)).then(|| Instant::now() + TTL);
+                self.epoch += 1;
+                self.drop_whole(|_| true);
+                self.cache = fresh.map(|warm| Cache::load(warm, false).0).unwrap_or_default();
+                self.from_client(held);
+            }
             Then::Pass => {}
             Then::Lstat(path) => match &packet {
                 Some(Packet::Attrs(attrs)) if current => {
@@ -1227,14 +1258,14 @@ async fn write_packets(mut output: impl AsyncWrite + Unpin, mut packets: mpsc::U
 
 pub async fn serve(args: &[String]) -> i32 {
     let (Some(socket), Some(warm_file)) = (args.first(), args.get(1)) else {
-        eprintln!("claudette: __helper sftp <socket> <warm file> [--writeback]");
+        eprintln!("claudette: __helper sftp <socket> <warm file> [--writeback|--refresh]");
         return 2;
     };
     let writeback = args[2..].iter().any(|a| a == "--writeback");
     let warm = std::fs::read(warm_file).ok().and_then(|bytes| Warm::decode(&bytes)).unwrap_or_default();
     let held = format!("{warm_file}.held");
     let _ = std::fs::rename(warm_file, &held);
-    let code = relay(socket, warm, writeback).await;
+    let code = relay(socket, warm, writeback, !writeback && args[2..].iter().any(|a| a == "--refresh")).await;
     let _ = std::fs::remove_file(held);
     std::process::exit(code)
 }
@@ -1253,7 +1284,7 @@ async fn run(near: &mut Near, from_client: &mut mpsc::UnboundedReceiver<Bytes>, 
     loop {
         let stale = near.whole.as_ref().map(|whole| whole.at + TTL);
         tokio::select! {
-            packet = from_client.recv(), if until.is_none() && !near.congested() => match packet {
+            packet = from_client.recv(), if until.is_none() && !near.congested() && !near.refreshing => match packet {
                 Some(packet) => near.from_client(packet),
                 None => {
                     near.client_left();
@@ -1275,7 +1306,7 @@ async fn run(near: &mut Near, from_client: &mut mpsc::UnboundedReceiver<Bytes>, 
     }
 }
 
-async fn relay(socket: &str, warm: Warm, writeback: bool) -> i32 {
+async fn relay(socket: &str, warm: Warm, writeback: bool, refresh: bool) -> i32 {
     let conn = match UnixStream::connect(socket).await {
         Ok(conn) => conn,
         Err(e) => {
@@ -1294,7 +1325,9 @@ async fn relay(socket: &str, warm: Warm, writeback: bool) -> i32 {
     let (packets, mut from_server) = mpsc::unbounded_channel();
     tokio::spawn(read_packets(server_read, packets));
 
+    let due = refresh.then(|| Instant::now() + TTL);
     let mut near = Near::new(warm, writeback, to_client, to_server, queue.clone());
+    near.refresh_due = due;
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(_int), Ok(_hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else { return 1 };
     let terminated = run(&mut near, &mut from_client, &mut from_server, async {
@@ -1422,6 +1455,57 @@ mod tests {
     fn warm_of(server: &mut crate::mount::sftp::Sessions) -> Warm {
         let parts = PathMap::parts(std::path::Path::new("/Users/me/app"));
         Warm::decode(&snapshot(server, &Plan { list: &["/"], tree: &["/memory"], files: vec![] }, Some(&parts))).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_files_are_revalidated_together_after_ten_seconds() {
+        let dir = std::env::temp_dir().join(format!("ct-refresh-{}", std::process::id()));
+        let commands = dir.join("commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        for name in ["same", "edit", "gone"] {
+            std::fs::write(commands.join(format!("{name}.md")), "old").unwrap();
+        }
+        let mut server = crate::mount::sftp::UserContent::new(&dir).unwrap();
+        let plan = Plan { tree: &["/"], files: server.warm_files(), ..Default::default() };
+        let mut rig = Rig::new(Warm::decode(&snapshot(&mut server, &plan, None)).unwrap(), false, server);
+        rig.near.refresh_due = Some(Instant::now() + TTL);
+        rig.settle().await;
+        std::fs::write(commands.join("edit.md"), "new").unwrap();
+        std::fs::write(commands.join("added.md"), "add").unwrap();
+        std::fs::remove_file(commands.join("gone.md")).unwrap();
+        let lookup = |id| Packet::Lstat(Lstat { id, path: "/.claude/commands/gone.md".into() });
+        let short = Duration::from_millis(1);
+        tokio::time::advance(TTL - short).await;
+        assert_eq!(rig.ask(lookup).1, 0);
+        assert!(matches!(rig.answer(), Packet::Attrs(_)));
+        tokio::time::advance(short).await;
+        assert_eq!(rig.ask(lookup).1, 1);
+        rig.settle().await;
+        assert_eq!(code(rig.answer()), StatusCode::NoSuchFile);
+        for (name, expected) in [("same", "old"), ("edit", "new"), ("added", "add")] {
+            let filename = format!("/.claude/commands/{name}.md");
+            assert_eq!(rig.ask(|id| Packet::Open(Open { id, filename, pflags: OpenFlags::READ, attrs: FileAttributes::empty() })).1, 0);
+            let h = handle(rig.answer());
+            assert_eq!(rig.ask(|id| Packet::Read(Read { id, handle: h, offset: 0, len: 100 })).1, 0);
+            assert!(matches!(rig.answer(), Packet::Data(d) if d.data == expected.as_bytes()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsupported_refresh_falls_back_to_the_server() {
+        let (base, root, mut server) = sessions("no-refresh");
+        let warm = warm_of(&mut server);
+        let mut rig = Rig::new(warm, false, server);
+        rig.near.refresh_due = Some(Instant::now() + TTL);
+        rig.settle().await;
+        std::fs::remove_file(root.join("old.jsonl")).unwrap();
+        tokio::time::advance(TTL).await;
+        rig.ask(|id| Packet::Lstat(Lstat { id, path: "/old.jsonl".into() }));
+        rig.settle().await;
+        assert_eq!(code(rig.answer()), StatusCode::NoSuchFile);
+        assert!(rig.near.refresh_due.is_none());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

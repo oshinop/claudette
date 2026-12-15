@@ -84,6 +84,13 @@ what it already knows:
   listing also answers that a name is not there. sshfs's own cache is off under the near end. A
   change made through the mount drops what it touches. A change made on this machine shows within
   those 10 s.
+- **Revalidation of read-only mounts.** After 10 s, the next lookup, directory open or file open
+  on the user content or plugin mount requests a new bounded snapshot for that mount. The remote
+  machine sends up to 4,096 SHA-256 digests covering each path and its cached bytes. The local
+  machine sends fresh listings and attributes and omits matching file bodies. The remote machine
+  checks each reference before replacing the cache. Unsupported requests, invalid references or
+  responses over 3 MiB fall back to ordinary SFTP reads. Project and session mounts do not use this
+  extension.
 - **Write-behind** for transcripts (see [Sessions](#sessions)).
 
 Anything else goes to this machine.

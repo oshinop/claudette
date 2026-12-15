@@ -4,6 +4,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::FutureExt;
 use russh_sftp::protocol::{File, FileAttributes, OpenFlags, StatusCode};
 use russh_sftp::server::Handler;
+use sha2::{Digest, Sha256};
 
 const FILE_MAX: u64 = 64 * 1024;
 const CONTENT_BUDGET: usize = 256 * 1024;
@@ -18,6 +19,26 @@ const MISSING: u8 = 3;
 const LISTING: u8 = 4;
 const CONTENT: u8 = 5;
 const PATHS: u8 = 6;
+const REUSE: u8 = 7;
+pub const REFRESH: &str = "refresh-v1@claudette";
+pub const MAX_DIGESTS: usize = 4096;
+const MAX_REPLY: usize = 3 << 20;
+
+pub fn fingerprint(path: &str, data: &[u8]) -> [u8; 32] {
+    Sha256::new().chain_update((path.len() as u64).to_be_bytes()).chain_update(path.as_bytes()).chain_update(data).finalize().into()
+}
+
+fn put_content(out: &mut BytesMut, path: &str, data: &[u8], known: &HashSet<[u8; 32]>) {
+    if !known.is_empty() && let Some(digest) = known.get(&fingerprint(path, data)) {
+        out.put_u8(REUSE);
+        put_str(out, path.as_bytes());
+        out.put_slice(digest);
+    } else {
+        out.put_u8(CONTENT);
+        put_str(out, path.as_bytes());
+        put_str(out, data);
+    }
+}
 
 #[derive(Default)]
 pub struct Plan<'a> {
@@ -101,10 +122,23 @@ fn list<H: Handler>(handler: &mut H, path: &str) -> Option<Vec<File>> {
 }
 
 pub fn snapshot<H: Handler>(handler: &mut H, plan: &Plan, paths: Option<&PathParts>) -> Vec<u8> {
-    crate::mount::sftp::quietly(|| encode(handler, plan, paths))
+    crate::mount::sftp::quietly(|| encode(handler, plan, paths, &HashSet::new()))
 }
 
-fn encode<H: Handler>(handler: &mut H, plan: &Plan, paths: Option<&PathParts>) -> Vec<u8> {
+pub fn refresh<H: Handler>(handler: &mut H, request: &str, data: &[u8], files: impl FnOnce(&H) -> Vec<String>) -> Result<Vec<u8>, StatusCode> {
+    if request != REFRESH {
+        return Err(StatusCode::OpUnsupported);
+    }
+    if data.len() > MAX_DIGESTS * 32 || !data.len().is_multiple_of(32) {
+        return Err(StatusCode::BadMessage);
+    }
+    let known = data.chunks_exact(32).map(|chunk| chunk.try_into().expect("32 bytes")).collect();
+    let plan = Plan { tree: &["/"], files: files(handler), ..Default::default() };
+    let reply = crate::mount::sftp::quietly(|| encode(handler, &plan, None, &known));
+    (reply.len() <= MAX_REPLY).then_some(reply).ok_or(StatusCode::Failure)
+}
+
+fn encode<H: Handler>(handler: &mut H, plan: &Plan, paths: Option<&PathParts>, known: &HashSet<[u8; 32]>) -> Vec<u8> {
     let mut out = BytesMut::new();
     if let Some(version) = now(handler.init(3, HashMap::new())) {
         out.put_u8(VERSION);
@@ -173,9 +207,7 @@ fn encode<H: Handler>(handler: &mut H, plan: &Plan, paths: Option<&PathParts>) -
             {
                 budget -= data.len().min(budget);
                 packed.insert(path.clone());
-                out.put_u8(CONTENT);
-                put_str(&mut out, path.as_bytes());
-                put_str(&mut out, &data);
+                put_content(&mut out, &path, &data, known);
             }
         }
     }
@@ -189,9 +221,7 @@ fn encode<H: Handler>(handler: &mut H, plan: &Plan, paths: Option<&PathParts>) -
         {
             packed.insert(path.clone());
             named -= data.len() as u64;
-            out.put_u8(CONTENT);
-            put_str(&mut out, path.as_bytes());
-            put_str(&mut out, &data);
+            put_content(&mut out, path, &data, known);
         }
     }
     out.to_vec()
@@ -216,6 +246,11 @@ fn get_attrs(input: &mut Bytes) -> Option<FileAttributes> {
 
 impl Warm {
     pub fn decode(bytes: &[u8]) -> Option<Warm> {
+        Self::decode_with(bytes, |_| None)
+    }
+
+    pub fn decode_with<'a>(bytes: &[u8], cached: impl Fn(&str) -> Option<&'a [u8]>) -> Option<Warm> {
+        let mut reuse_budget = NAMED_FILE_MAX as usize + CONTENT_BUDGET;
         let mut input = Bytes::copy_from_slice(bytes);
         let mut warm = Warm::default();
         while input.has_remaining() {
@@ -254,6 +289,15 @@ impl Warm {
                     let path = get_string(&mut input)?;
                     warm.contents.push((path, get_str(&mut input)?.to_vec()));
                 }
+                REUSE => {
+                    let path = get_string(&mut input)?;
+                    let data = cached(&path)?;
+                    reuse_budget = reuse_budget.checked_sub(data.len())?;
+                    if input.remaining() < 32 || input.split_to(32).as_ref() != fingerprint(&path, data) {
+                        return None;
+                    }
+                    warm.contents.push((path, data.to_vec()));
+                }
                 PATHS => {
                     warm.paths = Some(PathParts {
                         workdir: get_string(&mut input)?,
@@ -272,6 +316,22 @@ impl Warm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_bodies_require_the_same_path_and_bytes() {
+        let data = vec![42; 1000];
+        let path = "/same.md";
+        let known = HashSet::from([fingerprint(path, &data)]);
+        let mut wire = BytesMut::new();
+        put_content(&mut wire, path, &data, &known);
+        assert!(wire.len() < 64);
+        assert!(Warm::decode(&wire).is_none());
+        assert!(Warm::decode_with(&wire, |_| Some(b"wrong")).is_none());
+        put_content(&mut wire, "/other.md", &data, &known);
+        assert!(wire.len() > data.len());
+        let warm = Warm::decode_with(&wire, |name| (name == path).then_some(&data[..])).unwrap();
+        assert_eq!(warm.contents, vec![(path.to_owned(), data.clone()), ("/other.md".to_owned(), data)]);
+    }
 
     #[test]
     fn a_warm_start_is_what_the_server_answers() {

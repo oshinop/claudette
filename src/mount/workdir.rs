@@ -143,8 +143,12 @@ pub fn mount(cwd: &Path, forwards: &Forwards, delivered: &Delivered) -> Script {
         "mkdir -p \"$L\" && mkdir -m 700 \"$T.sessions\" || exit 1".to_owned(),
     ]);
     let near = |socket: &str, name: &str| {
-        let writeback = if name == "sessions" { " --writeback" } else { "" };
-        format!("\"$CLAUDETTE_HELPER\" __helper sftp {} \"$T.{name}.warm\"{writeback}", shell_quote(socket))
+        let mode = match name {
+            "sessions" => " --writeback",
+            "user" | "plugins" => " --refresh",
+            _ => "",
+        };
+        format!("\"$CLAUDETTE_HELPER\" __helper sftp {} \"$T.{name}.warm\"{mode}", shell_quote(socket))
     };
     let helper = format!(
         "\"$CLAUDETTE_HELPER\" __helper config \"$HOME/.claude\" \"$HOME\" \"$T.laptop\" {} \"$K\" \"$T.sessions\" \"$T.user/.claude\" 2>\"$T.config.log\"",
